@@ -1,0 +1,107 @@
+name: Release
+
+# Push a tag such as v0.1.0 (or run it manually with a version) to build macOS and Windows zips and publish a release.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to release, e.g. 0.1.0 (tag becomes v0.1.0)"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      tag: ${{ steps.v.outputs.tag }}
+    steps:
+      - id: v
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            VERSION="${{ inputs.version }}"
+          else
+            VERSION="${GITHUB_REF_NAME#v}"
+          fi
+          VERSION="${VERSION#v}"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
+
+  build-macos:
+    needs: version
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build macOS app bundle
+        run: |
+          VERSION="${{ needs.version.outputs.version }}" BUILD_NUMBER="${{ github.run_number }}" scripts/bundle-macos.sh
+          mkdir -p dist
+          ditto -c -k --keepParent target/Mirrovex.app "dist/Mirrovex-${{ needs.version.outputs.version }}-macos.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mirrovex-macos
+          path: dist/*.zip
+
+  build-windows:
+    needs: version
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build Windows zip
+        shell: pwsh
+        run: |
+          cargo build --release -p mirrovex --locked
+          $v = "${{ needs.version.outputs.version }}"
+          $out = "dist/Mirrovex-$v-windows-x64"
+          New-Item -ItemType Directory -Force -Path "$out/profiles" | Out-Null
+          Copy-Item target/release/mirrovex.exe "$out/"
+          Copy-Item profiles/*.json "$out/profiles/"
+          Copy-Item README.md, README.vi.md, LICENSE "$out/"
+          Compress-Archive -Path $out -DestinationPath "dist/Mirrovex-$v-windows-x64.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mirrovex-windows
+          path: dist/*.zip
+
+  publish:
+    needs: [version, build-macos, build-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.version.outputs.tag }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          cat > notes.md <<EOF
+          ## Install
+
+          - **macOS (14+)**: download **Mirrovex-$VERSION-macos.zip**, unpack \`Mirrovex.app\`, and install \`ffmpeg\` (\`brew install ffmpeg\`).
+          - **Windows (10/11 x64)**: download **Mirrovex-$VERSION-windows-x64.zip**, install **Apple Devices** (or iTunes) for the USB driver, and place \`ffmpeg.exe\` beside \`mirrovex.exe\` (or install \`winget install ffmpeg\`).
+
+          ## Cài đặt
+
+          - **macOS (14+)**: tải **Mirrovex-$VERSION-macos.zip**, giải nén \`Mirrovex.app\`, và cài \`ffmpeg\` (\`brew install ffmpeg\`).
+          - **Windows (10/11 x64)**: tải **Mirrovex-$VERSION-windows-x64.zip**, cài **Apple Devices** (hoặc iTunes) để có driver USB, và đặt \`ffmpeg.exe\` cạnh \`mirrovex.exe\` (hoặc chạy \`winget install ffmpeg\`).
+          EOF
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" artifacts/*.zip --clobber
+          else
+            gh release create "$TAG" artifacts/*.zip --title "Mirrovex $VERSION" \
+              --notes-file notes.md --generate-notes --target "$GITHUB_SHA"
+          fi
