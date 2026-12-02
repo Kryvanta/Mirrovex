@@ -1,0 +1,72 @@
+# Mirrovex
+
+**Mirror and control an iPhone from Windows or macOS.** Plug the iPhone in over USB: its screen shows in a window on the computer at 60 fps, the mouse becomes your finger, and key mapping lets you play mobile games such as Free Fire with mouse and keyboard.
+
+[Tiếng Việt](README.vi.md) · Developed by **Kryvanta** · See also [iDesk](https://github.com/Kryvanta/iDesk) for desktop mode on iPhone and iPad, and [Olyvexis](https://github.com/Kryvanta/Olyvexis) for Android.
+
+> **Experimental.** Mirrovex needs **iOS 27+** with Developer Mode on. It uses the screen and touch services iOS 27 provides over USB, so nothing is installed on the iPhone and no jailbreak is needed. Tested with an iPhone 16 Pro on macOS; Windows builds are still being tested.
+
+## Features
+
+- **Mirroring**: HEVC stream at up to 60 fps, hardware-decoded (VideoToolbox / D3D11VA), Low / Medium / Native quality, follows the iPhone's rotation.
+- **Touch**: click, drag and swipe on the picture; up to 5 touches at once; real Home button.
+- **Game mode**: locks the mouse to the window. The mouse turns the camera, WASD drives the joystick, keys and mouse buttons press on-screen buttons.
+- **Key mapping editor**: click an empty spot to add a button and press its key, drag to move, set joystick and camera areas. Profiles are plain JSON.
+- **One-to-one mapping only**: one key press is one touch. No macros, auto-fire or recoil control.
+
+## Requirements
+
+| | You need |
+| --- | --- |
+| iPhone | iOS 27+, **Developer Mode** on, trust this computer |
+| macOS | macOS 14+, `brew install ffmpeg` |
+| Windows | Windows 10/11, the **Apple Devices** app (or iTunes) for the USB driver, `winget install ffmpeg` or `ffmpeg.exe` next to `mirrovex.exe` |
+
+## Build and run
+
+Needs stable Rust (edition 2024).
+
+```bash
+git clone https://github.com/Kryvanta/Mirrovex.git && cd Mirrovex
+cargo run --release -p mirrovex
+```
+
+Packages:
+
+```bash
+scripts/bundle-macos.sh       # writes target/Mirrovex.app
+scripts/package-windows.sh    # cross-build from a Mac to target/dist/Mirrovex-<version>-windows-x64.zip
+```
+
+The Windows cross-build needs `rustup target add x86_64-pc-windows-gnu` and `brew install mingw-w64`.
+
+## Controls
+
+| Key | Does |
+| --- | --- |
+| Click / drag on the picture | Tap / swipe |
+| `` ` `` | Game mode on / off |
+| `Esc` | Leave game mode |
+| `F1` | Show key positions |
+| `R` | Rotate the picture |
+| `H` | Home |
+
+Free Fire default (HUD of an iPhone 16 Pro): `WASD` move, `Alt` walk, mouse aim, left click fire, right click scope, `Space` jump, `C` crouch, `R` reload, `Q` / `E` / `Z` / `2` / `5` / `Tab` other buttons. Change any of them with **Edit keys**.
+
+Saved profiles live in `%APPDATA%\Mirrovex\profiles` (Windows) or `~/Library/Application Support/Mirrovex/profiles` (macOS).
+
+## Development
+
+| Path | Role |
+| --- | --- |
+| `app/` | GUI (egui), ffmpeg decoder, key mapping editor |
+| `crates/mv-device/` | iPhone connection: USB tunnel, video, touch, rotation, Home |
+| `crates/mv-keymap/` | Profiles and the key-to-touch engine |
+| `crates/mv-touch/` | Touch slots, orientation, coordinates |
+| `profiles/` | Bundled game profiles |
+
+```bash
+cargo test --workspace
+```
+
+[AGPL-3.0](LICENSE) · © Kryvanta · Mirrovex is not affiliated with Apple or any game developer.

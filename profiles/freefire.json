@@ -1,0 +1,20 @@
+{
+  "name": "Free Fire (iPhone 16 Pro, default HUD)",
+  "game": "com.dts.freefireth",
+  "toggle_key": "Backquote",
+  "controls": [
+    {"type": "joystick", "up": "W", "left": "A", "down": "S", "right": "D", "center": [0.196, 0.745], "radius": 0.07, "walk_key": "AltLeft"},
+    {"type": "camera", "anchor": [0.58, 0.42], "region": [0.32, 0.08, 0.96, 0.92], "sensitivity": [0.0004, 0.0004]},
+    {"type": "hold", "key": "MouseLeft", "pos": [0.811, 0.735]},
+    {"type": "tap", "key": "MouseRight", "pos": [0.902, 0.548]},
+    {"type": "tap", "key": "Space", "pos": [0.9, 0.7]},
+    {"type": "tap", "key": "C", "pos": [0.881, 0.888]},
+    {"type": "tap", "key": "R", "pos": [0.682, 0.932]},
+    {"type": "tap", "key": "2", "pos": [0.739, 0.936]},
+    {"type": "tap", "key": "Q", "pos": [0.616, 0.7]},
+    {"type": "tap", "key": "5", "pos": [0.088, 0.594]},
+    {"type": "tap", "key": "Tab", "pos": [0.167, 0.926]},
+    {"type": "tap", "key": "E", "pos": [0.721, 0.825]},
+    {"type": "tap", "key": "Z", "pos": [0.807, 0.932]}
+  ]
+}

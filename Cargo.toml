@@ -1,0 +1,30 @@
+[workspace]
+resolver = "2"
+members = ["crates/mv-touch", "crates/mv-keymap", "crates/mv-device", "app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+
+[workspace.dependencies]
+# Pinned to a commit: multi-touch HID + display_stream are newer than the last crates.io release.
+idevice = { git = "https://github.com/jkcoxson/idevice", rev = "49e95846aede47a819177fcd51fcfbf92f1087a1", default-features = false, features = [
+  "ring",
+  "usbmuxd",
+  "core_device",
+  "core_device_proxy",
+  "display_stream",
+  "rsd",
+  "xpc",
+  "tunnel_tcp_stack",
+] }
+tokio = { version = "1.43", features = ["full"] }
+uuid = { version = "1", features = ["v4"] }
+log = "0.4"
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+debug = 1

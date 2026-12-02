@@ -1,0 +1,18 @@
+[package]
+name = "mirrovex"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Mirrovex: mirror a USB iPhone, control it with mouse and keyboard."
+
+[dependencies]
+mv-touch = { path = "../crates/mv-touch" }
+mv-device = { path = "../crates/mv-device" }
+mv-keymap = { path = "../crates/mv-keymap" }
+tokio.workspace = true
+log.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "persistence"] }
+rfd = "0.15"

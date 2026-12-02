@@ -1,0 +1,12 @@
+[package]
+name = "mv-keymap"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Mirrovex keymap: profile format + engine turning keys/mouse into multi-touch."
+
+[dependencies]
+mv-touch = { path = "../mv-touch" }
+serde.workspace = true
+serde_json.workspace = true
+log.workspace = true

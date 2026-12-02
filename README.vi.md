@@ -1,0 +1,72 @@
+# Mirrovex
+
+**Phản chiếu và điều khiển iPhone từ Windows hoặc macOS.** Cắm iPhone qua cáp USB: màn hình hiện trong một cửa sổ trên máy tính ở 60 fps, chuột thay cho ngón tay, và key mapping cho phép chơi game mobile như Free Fire bằng chuột và bàn phím.
+
+[English](README.md) · Phát triển bởi **Kryvanta** · Xem thêm [iDesk](https://github.com/Kryvanta/iDesk) cho chế độ desktop trên iPhone và iPad, và [Olyvexis](https://github.com/Kryvanta/Olyvexis) cho Android.
+
+> **Thử nghiệm.** Mirrovex cần **iOS 27+** và bật Developer Mode. App dùng dịch vụ màn hình và cảm ứng mà iOS 27 cung cấp qua USB, nên không cài gì lên iPhone và không cần jailbreak. Đã thử với iPhone 16 Pro trên macOS; bản Windows vẫn đang được kiểm thử.
+
+## Tính năng
+
+- **Phản chiếu**: luồng HEVC tới 60 fps, giải mã phần cứng (VideoToolbox / D3D11VA), chất lượng Thấp / Vừa / Gốc, tự xoay theo iPhone.
+- **Cảm ứng**: click, kéo và vuốt trên hình; tối đa 5 điểm chạm cùng lúc; nút Home thật.
+- **Chế độ game**: khoá chuột trong cửa sổ. Chuột xoay camera, WASD điều khiển joystick, phím và nút chuột bấm các nút trên màn hình.
+- **Trình sửa phím**: bấm chỗ trống để thêm nút rồi nhấn phím, kéo để di chuyển, đặt vùng joystick và camera. Profile là file JSON.
+- **Chỉ ánh xạ 1:1**: một lần nhấn phím là một lần chạm. Không có macro, auto-fire hay chống giật.
+
+## Yêu cầu
+
+| | Cần có |
+| --- | --- |
+| iPhone | iOS 27+, bật **Developer Mode**, tin cậy máy tính này |
+| macOS | macOS 14+, `brew install ffmpeg` |
+| Windows | Windows 10/11, app **Apple Devices** (hoặc iTunes) để có driver USB, `winget install ffmpeg` hoặc đặt `ffmpeg.exe` cạnh `mirrovex.exe` |
+
+## Build và chạy
+
+Cần Rust stable (edition 2024).
+
+```bash
+git clone https://github.com/Kryvanta/Mirrovex.git && cd Mirrovex
+cargo run --release -p mirrovex
+```
+
+Đóng gói:
+
+```bash
+scripts/bundle-macos.sh       # xuất ra target/Mirrovex.app
+scripts/package-windows.sh    # build chéo từ Mac ra target/dist/Mirrovex-<version>-windows-x64.zip
+```
+
+Build chéo cho Windows cần `rustup target add x86_64-pc-windows-gnu` và `brew install mingw-w64`.
+
+## Điều khiển
+
+| Phím | Tác dụng |
+| --- | --- |
+| Click / kéo trên hình | Chạm / vuốt |
+| `` ` `` | Bật / tắt chế độ game |
+| `Esc` | Thoát chế độ game |
+| `F1` | Hiện vị trí phím |
+| `R` | Xoay hình |
+| `H` | Home |
+
+Mặc định cho Free Fire (HUD của iPhone 16 Pro): `WASD` di chuyển, `Alt` đi bộ, chuột ngắm, chuột trái bắn, chuột phải ngắm scope, `Space` nhảy, `C` ngồi, `R` nạp đạn, `Q` / `E` / `Z` / `2` / `5` / `Tab` các nút khác. Đổi bất kỳ phím nào bằng **Sửa phím**.
+
+Profile đã lưu nằm ở `%APPDATA%\Mirrovex\profiles` (Windows) hoặc `~/Library/Application Support/Mirrovex/profiles` (macOS).
+
+## Phát triển
+
+| Thư mục | Vai trò |
+| --- | --- |
+| `app/` | Giao diện (egui), bộ giải mã ffmpeg, trình sửa phím |
+| `crates/mv-device/` | Kết nối iPhone: tunnel USB, video, cảm ứng, xoay, Home |
+| `crates/mv-keymap/` | Profile và bộ chuyển phím sang chạm |
+| `crates/mv-touch/` | Điểm chạm, hướng màn hình, toạ độ |
+| `profiles/` | Profile game có sẵn |
+
+```bash
+cargo test --workspace
+```
+
+[AGPL-3.0](LICENSE) · © Kryvanta · Mirrovex không liên quan tới Apple hay nhà phát triển game nào.

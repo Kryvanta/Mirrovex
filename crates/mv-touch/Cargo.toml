@@ -1,0 +1,8 @@
+[package]
+name = "mv-touch"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Mirrovex touch engine: 5-slot multi-touch state and screen-orientation mapping (no device I/O)."
+
+[dependencies]
