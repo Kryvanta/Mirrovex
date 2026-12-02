@@ -1,6 +1,6 @@
 # Mirrovex
 
-**Phản chiếu và điều khiển iPhone từ Windows hoặc macOS.** Cắm iPhone qua cáp USB: màn hình hiện trong một cửa sổ trên máy tính ở 60 fps, chuột thay cho ngón tay, và key mapping cho phép chơi game mobile như Free Fire bằng chuột và bàn phím.
+**Phản chiếu và điều khiển iPhone hoặc điện thoại Android từ Windows hay macOS.** Cắm cáp USB rồi chọn loại thiết bị trong Cài đặt. iPhone hỗ trợ điều khiển game đa điểm; Android hiện hỗ trợ phản chiếu và thao tác chuột một ngón qua ADB.
 
 [English](README.md) · Phát triển bởi **Kryvanta** · Xem thêm [iDesk](https://github.com/Kryvanta/iDesk) cho chế độ desktop trên iPhone và iPad, và [Olyvexis](https://github.com/Kryvanta/Olyvexis) cho Android.
 
@@ -19,6 +19,7 @@
 | | Cần có |
 | --- | --- |
 | iPhone | iOS 27+, bật **Developer Mode**, tin cậy máy tính này |
+| Android | Bật Gỡ lỗi USB, chấp nhận máy tính, cài Android Platform Tools (`adb`) trong PATH |
 | macOS | macOS 14+, `brew install ffmpeg` |
 | Windows | Windows 10/11, app **Apple Devices** (hoặc iTunes) để có driver USB, `winget install ffmpeg` hoặc đặt `ffmpeg.exe` cạnh `mirrovex.exe` |
 
@@ -42,6 +43,8 @@ Build chéo cho Windows cần `rustup target add x86_64-pc-windows-gnu` và `bre
 
 ## Điều khiển
 
+Với Android, chọn **Android** trong Cài đặt rồi mở lại Mirrovex. ADB `screenrecord` cung cấp video H.264; ADB `input` gửi thao tác chạm hoặc vuốt khi thả chuột. Cách này có độ trễ cao hơn, chưa hỗ trợ chạm đồng thời hoặc chế độ game. Sau khi xoay điện thoại có thể cần mở lại Mirrovex.
+
 | Phím | Tác dụng |
 | --- | --- |
 | Click / kéo trên hình | Chạm / vuốt |
@@ -61,6 +64,7 @@ Profile đã lưu nằm ở `%APPDATA%\Mirrovex\profiles` (Windows) hoặc `~/Li
 | --- | --- |
 | `app/` | Giao diện (egui), bộ giải mã ffmpeg, trình sửa phím |
 | `crates/mv-device/` | Kết nối iPhone: tunnel USB, video, cảm ứng, xoay, Home |
+| `app/src/android.rs` | Kết nối Android: video ADB, chạm một ngón, Home |
 | `crates/mv-keymap/` | Profile và bộ chuyển phím sang chạm |
 | `crates/mv-touch/` | Điểm chạm, hướng màn hình, toạ độ |
 | `profiles/` | Profile game có sẵn |

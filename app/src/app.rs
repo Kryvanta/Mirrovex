@@ -31,6 +31,13 @@ pub enum Quality {
     Native,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum DeviceKind {
+    #[default]
+    Iphone,
+    Android,
+}
+
 impl Quality {
     fn max_height(self) -> Option<u32> {
         match self {
@@ -41,9 +48,9 @@ impl Quality {
     }
     fn label(self) -> &'static str {
         match self {
-            Quality::Low => "Thấp (1280) — máy yếu",
+            Quality::Low => "Thấp (1280): máy yếu",
             Quality::Medium => "Vừa (1920)",
-            Quality::Native => "Gốc (2656) — nét nhất",
+            Quality::Native => "Gốc: nét nhất",
         }
     }
 }
@@ -59,6 +66,7 @@ pub struct Settings {
     pub invert_x: bool,
     pub invert_y: bool,
     pub quality: Quality,
+    pub device: DeviceKind,
     pub overlay: bool,
     /// `None` = bundled Free Fire profile.
     pub profile_path: Option<String>,
@@ -74,6 +82,7 @@ impl Default for Settings {
             invert_x: false,
             invert_y: false,
             quality: Quality::Medium,
+            device: DeviceKind::Iphone,
             overlay: true,
             profile_path: None,
         }
@@ -105,6 +114,7 @@ pub struct MirrovexApp {
     frames: Option<decoder::SharedFrame>,
     _decoder: Option<decoder::Decoder>,
     quality_running: Quality,
+    device_running: DeviceKind,
 
     // device state
     ready: bool,
@@ -171,6 +181,7 @@ impl MirrovexApp {
         let mut app = Self {
             logs,
             quality_running: settings.quality,
+            device_running: settings.device,
             settings,
             fatal: None,
             events: None,
@@ -213,7 +224,8 @@ impl MirrovexApp {
         let (touch_tx, touch_rx) = tmpsc::unbounded_channel::<Vec<Contact>>();
         let (event_tx, event_rx) = mpsc::channel::<DeviceEvent>();
         let (button_tx, button_rx) = tmpsc::unbounded_channel::<Button>();
-        match decoder::spawn(video_rx, self.settings.quality.max_height()) {
+        let codec = match self.settings.device { DeviceKind::Iphone => decoder::Codec::Hevc, DeviceKind::Android => decoder::Codec::H264 };
+        match decoder::spawn(video_rx, self.settings.quality.max_height(), codec) {
             Ok((d, frames)) => {
                 self._decoder = Some(d);
                 self.frames = Some(frames);
@@ -224,11 +236,15 @@ impl MirrovexApp {
             }
         }
         self.quality_running = self.settings.quality;
+        self.device_running = self.settings.device;
         let io = DeviceIo { video: video_tx, touches: touch_rx, buttons: button_rx, events: event_tx };
         let repaint = ctx.clone();
         let _ = thread::Builder::new().name("device".into()).spawn(move || {
             let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio");
-            rt.block_on(mv_device::run(io));
+            match codec {
+                decoder::Codec::Hevc => rt.block_on(mv_device::run(io)),
+                decoder::Codec::H264 => crate::android::run(io),
+            }
             repaint.request_repaint();
         });
         self.events = Some(event_rx);
@@ -250,7 +266,8 @@ impl MirrovexApp {
                 DeviceEvent::Ready { udid } => {
                     self.ready = true;
                     self.status_is_error = false;
-                    self.status = format!("Đã kết nối iPhone {}", &udid[..udid.len().min(8)]);
+                    let name = match self.device_running { DeviceKind::Iphone => "iPhone", DeviceKind::Android => "Android" };
+                    self.status = format!("Đã kết nối {name} {}", &udid[..udid.len().min(8)]);
                 }
                 DeviceEvent::Rotation(deg) => {
                     let o = Orientation::from_degrees(deg);
@@ -263,7 +280,7 @@ impl MirrovexApp {
                     self.ready = false;
                     self.touches = TouchState::new();
                     self.mouse_down = false;
-                    self.status = format!("{} — đang thử lại…", translate_status(&e));
+                    self.status = format!("{}: đang thử lại…", translate_status(&e));
                     self.status_is_error = true;
                 }
             }
@@ -443,10 +460,10 @@ impl MirrovexApp {
         if f1 {
             self.settings.overlay = !self.settings.overlay;
         }
-        if game && self.ready {
+        if game && self.ready && self.device_running == DeviceKind::Iphone {
             self.set_game_mode(ctx, true);
         }
-        if r {
+        if r && self.device_running == DeviceKind::Iphone {
             let o = self.orientation.next();
             log::info!("orientation -> {o:?} (manual)");
             self.set_orientation(o);
@@ -493,10 +510,10 @@ impl MirrovexApp {
                         }
                     }
                     ui.separator();
-                    if ui.add_enabled(self.ready, egui::Button::new("Home")).on_hover_text("Nút Home của iPhone (phím H)").clicked() {
+                    if ui.add_enabled(self.ready, egui::Button::new("Home")).on_hover_text("Nút Home (phím H)").clicked() {
                         self.home_swipe();
                     }
-                    if ui.button("Xoay").on_hover_text("Xoay hình bằng tay (phím R) — bình thường app tự xoay theo iPhone").clicked() {
+                    if ui.add_enabled(self.device_running == DeviceKind::Iphone, egui::Button::new("Xoay")).on_hover_text("Xoay hình iPhone bằng tay (phím R)").clicked() {
                         let o = self.orientation.next();
                         self.set_orientation(o);
                     }
@@ -504,7 +521,7 @@ impl MirrovexApp {
                     let mut game = self.game_mode;
                     let label = RichText::new("Chế độ game").strong();
                     if ui
-                        .add_enabled(self.ready, egui::Button::new(label).selected(game))
+                        .add_enabled(self.ready && self.device_running == DeviceKind::Iphone, egui::Button::new(label).selected(game))
                         .on_hover_text(format!(
                             "Khoá chuột vào cửa sổ: chuột = camera, bàn phím = các nút trong game.\nBật/tắt: phím {}  ·  Thoát: Esc",
                             mv_keymap::short_label(self.engine.toggle_key())
@@ -522,6 +539,16 @@ impl MirrovexApp {
     fn settings_window(&mut self, ctx: &egui::Context) {
         let mut open = self.show_settings;
         egui::Window::new("Cài đặt").open(&mut open).resizable(false).collapsible(false).default_width(340.0).show(ctx, |ui| {
+            ui.heading("Thiết bị");
+            egui::ComboBox::from_label("Nền tảng").selected_text(match self.settings.device { DeviceKind::Iphone => "iPhone", DeviceKind::Android => "Android" }).show_ui(ui, |ui| {
+                ui.selectable_value(&mut self.settings.device, DeviceKind::Iphone, "iPhone");
+                ui.selectable_value(&mut self.settings.device, DeviceKind::Android, "Android");
+            });
+            if self.settings.device != self.device_running { ui.label("Áp dụng khi mở lại Mirrovex."); }
+            if self.settings.device == DeviceKind::Android {
+                ui.label("Android dùng ADB: hỗ trợ chạm và vuốt một ngón; chưa hỗ trợ game mode hoặc đa điểm.");
+            }
+            ui.add_space(8.0);
             ui.heading("Profile phím");
             ui.label(RichText::new(&self.engine.profile().name).strong());
             ui.label(match &self.settings.profile_path {
@@ -693,7 +720,7 @@ impl MirrovexApp {
                     let s = (avail.width() / vw).min(avail.height() / vh);
                     let rect = Rect::from_center_size(avail.center(), Vec2::new(vw * s, vh * s));
                     ui.painter().rect_filled(rect, CornerRadius::same(18), Color32::from_rgb(34, 36, 42));
-                    ui.painter().text(rect.center(), Align2::CENTER_CENTER, "Chưa có hình iPhone — vẫn sửa phím được", FontId::proportional(16.0), Color32::from_gray(120));
+                    ui.painter().text(rect.center(), Align2::CENTER_CENTER, "Chưa có hình thiết bị - vẫn sửa phím được", FontId::proportional(16.0), Color32::from_gray(120));
                     self.video_rect = Some(rect);
                     ed.picture_input(ui, rect);
                     ed.draw(ui.painter(), rect);
@@ -727,7 +754,7 @@ impl MirrovexApp {
             }
             if self.game_mode {
                 let toggle = mv_keymap::short_label(self.engine.toggle_key());
-                let text = format!("Chế độ game — {toggle} hoặc Esc để thả chuột");
+                let text = format!("Chế độ game: {toggle} hoặc Esc để thả chuột");
                 let galley = ui.painter().layout_no_wrap(text, FontId::proportional(14.0), Color32::WHITE);
                 let r = Rect::from_center_size(Pos2::new(rect.center().x, rect.top() + 18.0), galley.size() + Vec2::new(18.0, 8.0));
                 ui.painter().rect_filled(r, CornerRadius::same(8), Color32::from_black_alpha(170));
@@ -745,11 +772,12 @@ impl MirrovexApp {
                 ui.label(RichText::new(&self.status).size(18.0));
                 ui.add_space(16.0);
                 ui.label(RichText::new("Cần có:").strong());
-                for line in [
-                    "• Cáp USB, iPhone mở khoá và đã bấm \"Tin cậy\" máy tính này",
-                    "• iOS 27 trở lên, đã bật Chế độ nhà phát triển",
-                    if cfg!(windows) { "• Đã cài Apple Devices (Microsoft Store) hoặc iTunes" } else { "• Finder thấy iPhone" },
-                ] {
+                let requirements = if self.device_running == DeviceKind::Android {
+                    ["Cáp USB và điện thoại Android đã mở khoá", "Bật Gỡ lỗi USB và chấp nhận máy tính", "Đã cài Android Platform Tools (adb)"]
+                } else {
+                    ["Cáp USB, iPhone mở khoá và đã bấm Tin cậy", "iOS 27 trở lên, đã bật Chế độ nhà phát triển", if cfg!(windows) { "Đã cài Apple Devices hoặc iTunes" } else { "Finder thấy iPhone" }]
+                };
+                for line in requirements {
                     ui.label(line);
                 }
             });
@@ -787,7 +815,19 @@ impl MirrovexApp {
 /// Device-layer status lines (English, technical) to what the player should do.
 fn translate_status(s: &str) -> String {
     let l = s.to_lowercase();
-    if l.contains("looking for iphone") {
+    if l.contains("looking for android") {
+        "Đang tìm điện thoại Android qua USB...".into()
+    } else if l.contains("starting android screen stream") {
+        "Đang bắt đầu phản chiếu Android...".into()
+    } else if l.contains("cannot start adb") {
+        "Không chạy được adb - cài Android Platform Tools và mở lại Mirrovex".into()
+    } else if l.contains("no authorized android device") {
+        "Chưa thấy Android qua USB - bật Gỡ lỗi USB và chấp nhận máy tính".into()
+    } else if l.contains("multiple android devices") {
+        "Có nhiều điện thoại Android qua USB - chỉ giữ một thiết bị".into()
+    } else if l.contains("android screen stream ended") {
+        "Luồng màn hình Android đã dừng".into()
+    } else if l.contains("looking for iphone") {
         "Đang tìm iPhone qua USB…".into()
     } else if l.contains("opening coredevice") {
         "Đang mở kết nối…".into()
@@ -795,18 +835,18 @@ fn translate_status(s: &str) -> String {
         "Đang bắt đầu phản chiếu…".into()
     } else if l.contains("cannot reach usbmuxd") {
         if cfg!(windows) {
-            "Chưa có dịch vụ Apple — cài Apple Devices (Microsoft Store) hoặc iTunes".into()
+            "Chưa có dịch vụ Apple: cài Apple Devices (Microsoft Store) hoặc iTunes".into()
         } else {
             "Không kết nối được dịch vụ usbmuxd của macOS".into()
         }
     } else if l.contains("no iphone on usb") {
-        "Chưa thấy iPhone — cắm cáp, mở khoá máy và bấm \"Tin cậy\"".into()
+        "Chưa thấy iPhone: cắm cáp, mở khoá máy và bấm \"Tin cậy\"".into()
     } else if l.contains("coredevice proxy failed") {
         "iPhone chưa bật Chế độ nhà phát triển (hoặc iOS quá cũ)".into()
     } else if l.contains("no displayservice") {
-        "iPhone chưa mount Developer Disk Image — cắm vào Mac chạy Mirrovex một lần".into()
+        "iPhone chưa mount Developer Disk Image: cắm vào Mac chạy Mirrovex một lần".into()
     } else if l.contains("no video for") {
-        "Mất hình — iPhone bị khoá hoặc rút cáp".into()
+        "Mất hình: iPhone bị khoá hoặc rút cáp".into()
     } else {
         s.to_string()
     }

@@ -1,6 +1,6 @@
-//! Video decoder: pipes Annex-B HEVC into an `ffmpeg` child process and reads raw RGBA frames
-//! back. Hardware decode (VideoToolbox on macOS, D3D11VA on Windows) keeps it cheap. Frames stay
-//! in the device's native portrait orientation; the GUI rotates them on the GPU.
+//! Video decoder: pipes Annex-B HEVC or H.264 into `ffmpeg` and reads raw RGBA frames
+//! back. Hardware decode (VideoToolbox on macOS, D3D11VA on Windows) keeps it cheap. iPhone frames
+//! stay in portrait orientation and the GUI rotates them on the GPU; Android frames are upright.
 //!
 //! P4 replaces this with in-process VideoToolbox / Media Foundation decoding.
 
@@ -28,6 +28,9 @@ pub type SharedFrame = Arc<Mutex<Option<Frame>>>;
 pub struct Decoder {
     child: Child,
 }
+
+#[derive(Clone, Copy)]
+pub enum Codec { Hevc, H264 }
 
 impl Drop for Decoder {
     fn drop(&mut self) {
@@ -70,13 +73,14 @@ fn hwaccel() -> &'static [&'static str] {
     }
 }
 
-/// Start ffmpeg. `video` yields Annex-B chunks. `max_height` scales the (portrait) picture down
+/// Start ffmpeg. `video` yields Annex-B chunks. `max_height` scales the picture down
 /// to at most that many rows; `None` keeps the stream's own size.
-pub fn spawn(video: mpsc::Receiver<Vec<u8>>, max_height: Option<u32>) -> Result<(Decoder, SharedFrame)> {
+pub fn spawn(video: mpsc::Receiver<Vec<u8>>, max_height: Option<u32>, codec: Codec) -> Result<(Decoder, SharedFrame)> {
     let mut args: Vec<String> = ["-hide_banner", "-loglevel", "info", "-nostats"].iter().map(|s| s.to_string()).collect();
     args.extend(hwaccel().iter().map(|s| s.to_string()));
+    let format = match codec { Codec::Hevc => "hevc", Codec::H264 => "h264" };
     args.extend(
-        ["-flags", "low_delay", "-probesize", "65536", "-analyzeduration", "0", "-f", "hevc", "-i", "pipe:0"]
+        ["-flags", "low_delay", "-probesize", "65536", "-analyzeduration", "0", "-f", format, "-i", "pipe:0"]
             .iter()
             .map(|s| s.to_string()),
     );

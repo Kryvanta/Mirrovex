@@ -1,6 +1,6 @@
 # Mirrovex
 
-**Mirror and control an iPhone from Windows or macOS.** Plug the iPhone in over USB: its screen shows in a window on the computer at 60 fps, the mouse becomes your finger, and key mapping lets you play mobile games such as Free Fire with mouse and keyboard.
+**Mirror and control an iPhone or Android phone from Windows or macOS.** Connect by USB and select the device type in Settings. iPhone supports multi-touch game controls; Android currently supports mirroring and one-finger mouse input through ADB.
 
 [Tiếng Việt](README.vi.md) · Developed by **Kryvanta** · See also [iDesk](https://github.com/Kryvanta/iDesk) for desktop mode on iPhone and iPad, and [Olyvexis](https://github.com/Kryvanta/Olyvexis) for Android.
 
@@ -19,6 +19,7 @@
 | | You need |
 | --- | --- |
 | iPhone | iOS 27+, **Developer Mode** on, trust this computer |
+| Android | USB debugging enabled and authorized, Android Platform Tools (`adb`) on PATH |
 | macOS | macOS 14+, `brew install ffmpeg` |
 | Windows | Windows 10/11, the **Apple Devices** app (or iTunes) for the USB driver, `winget install ffmpeg` or `ffmpeg.exe` next to `mirrovex.exe` |
 
@@ -42,6 +43,8 @@ The Windows cross-build needs `rustup target add x86_64-pc-windows-gnu` and `bre
 
 ## Controls
 
+For Android, choose **Android** in Settings and reopen Mirrovex. ADB `screenrecord` provides H.264 video and ADB `input` sends a tap or swipe when the mouse is released. This path has higher latency and does not support simultaneous touches or game mode. Changing phone orientation may require reopening Mirrovex.
+
 | Key | Does |
 | --- | --- |
 | Click / drag on the picture | Tap / swipe |
@@ -61,6 +64,7 @@ Saved profiles live in `%APPDATA%\Mirrovex\profiles` (Windows) or `~/Library/App
 | --- | --- |
 | `app/` | GUI (egui), ffmpeg decoder, key mapping editor |
 | `crates/mv-device/` | iPhone connection: USB tunnel, video, touch, rotation, Home |
+| `app/src/android.rs` | Android connection: ADB video, one-finger input, Home |
 | `crates/mv-keymap/` | Profiles and the key-to-touch engine |
 | `crates/mv-touch/` | Touch slots, orientation, coordinates |
 | `profiles/` | Bundled game profiles |

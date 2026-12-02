@@ -1,4 +1,4 @@
-//! Mirrovex: mirror a USB iPhone (iOS 27+) in a window and play it with mouse and keyboard.
+//! Mirrovex: mirror a USB iPhone or Android phone in a window.
 //!
 //! Outside game mode the mouse is a finger (click = tap, drag = swipe). Game mode (toolbar button or
 //! the profile's toggle key, default `` ` ``) captures the mouse: its motion drives the camera
@@ -8,6 +8,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
+mod android;
 mod decoder;
 mod editor;
 mod logbuf;

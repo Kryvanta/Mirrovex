@@ -250,7 +250,7 @@ impl Editor {
         let Some(name) = name else { return false };
         if name == self.profile.toggle_key {
             // Refused: keep waiting for another key.
-            self.message = Some((false, format!("{} dùng để bật/tắt chế độ game — bấm phím khác.", mv_keymap::short_label(&name))));
+            self.message = Some((false, format!("{} dùng để bật/tắt chế độ game: bấm phím khác.", mv_keymap::short_label(&name))));
             return true;
         }
         self.capture = None;
@@ -422,7 +422,7 @@ impl Editor {
             if ui.add_enabled(self.capture.is_none(), egui::Button::new(RichText::new("Lưu").strong())).clicked() {
                 self.drop_unassigned(None);
                 let joy_missing = self.slots().into_iter().any(|s| matches!(s, Slot::Joy(..)) && self.get(s).is_empty());
-                match if joy_missing { Err("Joystick còn thiếu phím — chọn joystick và gán đủ 4 hướng.".to_string()) } else { self.profile.validate() } {
+                match if joy_missing { Err("Joystick còn thiếu phím: chọn joystick và gán đủ 4 hướng.".to_string()) } else { self.profile.validate() } {
                     Ok(()) => action = Action::Save(self.profile.clone()),
                     Err(e) => self.message = Some((false, e)),
                 }

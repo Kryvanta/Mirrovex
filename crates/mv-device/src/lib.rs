@@ -88,7 +88,7 @@ async fn first_usb_provider(label: &str) -> Result<(String, Box<dyn IdeviceProvi
     let dev = devs
         .iter()
         .find(|d| d.connection_type == Connection::Usb)
-        .ok_or_else(|| "no iPhone on USB — plug it in, unlock it and tap Trust".to_string())?;
+        .ok_or_else(|| "no iPhone on USB: plug it in, unlock it and tap Trust".to_string())?;
     let addr = UsbmuxdAddr::from_env_var().map_err(|e| format!("bad USBMUXD_SOCKET_ADDRESS: {e:?}"))?;
     Ok((dev.udid.clone(), Box::new(dev.to_provider(addr, label))))
 }
@@ -189,7 +189,7 @@ async fn session(io: &mut DeviceIo, send: &impl Fn(DeviceEvent)) -> Result<Strin
         ))
         .await
         .map_err(|e| {
-            format!("video stream failed (camera/mic in use, or the media daemon is stuck — reboot phone): {e:?}")
+            format!("video stream failed (camera/mic in use, or the media daemon is stuck: reboot phone): {e:?}")
         })?;
     let video_rtcp = RtcpPeer::from_answer(&video_answer);
     log::info!("rtcp video {video_rtcp:?}, audio {audio_rtcp:?}");
