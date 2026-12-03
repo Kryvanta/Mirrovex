@@ -5,8 +5,43 @@ cd "$(dirname "$0")/.."
 cargo build --release -p mirrovex
 APP=target/Mirrovex.app
 rm -rf "$APP"
-mkdir -p "$APP/Contents/MacOS"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp target/release/mirrovex "$APP/Contents/MacOS/mirrovex"
+ARCH=$(uname -m)
+case "$ARCH" in
+  arm64) FF_ARCH=arm64 ;;
+  x86_64) FF_ARCH=x64 ;;
+  *) FF_ARCH="" ;;
+esac
+if [ -n "$FF_ARCH" ]; then
+  CACHE_DIR="target/vendor-ffmpeg"
+  CACHE_BIN="$CACHE_DIR/ffmpeg-darwin-$FF_ARCH"
+  mkdir -p "$CACHE_DIR"
+  if [ ! -x "$CACHE_BIN" ]; then
+    FF_URL="https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/ffmpeg-darwin-${FF_ARCH}.gz"
+    echo "fetching static ffmpeg ($FF_ARCH)..."
+    GZ_TMP="$CACHE_BIN.gz.tmp"
+    BIN_TMP="$CACHE_BIN.tmp"
+    if curl -fsSL "$FF_URL" -o "$GZ_TMP" && gzip -dc "$GZ_TMP" > "$BIN_TMP"; then
+      chmod +x "$BIN_TMP"
+      mv "$BIN_TMP" "$CACHE_BIN"
+    else
+      echo "warning: could not fetch bundled ffmpeg; relying on Homebrew/PATH" >&2
+    fi
+    rm -f "$GZ_TMP" "$BIN_TMP"
+  fi
+  if [ -x "$CACHE_BIN" ]; then
+    cp "$CACHE_BIN" "$APP/Contents/MacOS/ffmpeg"
+    chmod +x "$APP/Contents/MacOS/ffmpeg"
+  fi
+fi
+ICONSET=$(mktemp -d)/Mirrovex.iconset
+mkdir -p "$ICONSET"
+for s in 16 32 128 256; do
+  sips -z $s $s app/assets/icon.png --out "$ICONSET/icon_${s}x${s}.png" >/dev/null
+  sips -z $((s * 2)) $((s * 2)) app/assets/icon.png --out "$ICONSET/icon_${s}x${s}@2x.png" >/dev/null
+done
+iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/Mirrovex.icns"
 VERSION=${VERSION:-0.1.0}
 BUILD_NUMBER=${BUILD_NUMBER:-1}
 cat > "$APP/Contents/Info.plist" <<PLIST
@@ -18,6 +53,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleName</key><string>Mirrovex</string>
   <key>CFBundleDisplayName</key><string>Mirrovex</string>
   <key>CFBundleExecutable</key><string>mirrovex</string>
+  <key>CFBundleIconFile</key><string>Mirrovex</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>${VERSION}</string>
   <key>CFBundleVersion</key><string>${BUILD_NUMBER}</string>
@@ -26,4 +62,5 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </dict>
 </plist>
 PLIST
+codesign --force --deep --sign - "$APP" >/dev/null 2>&1 || true
 echo "built $APP"

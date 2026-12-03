@@ -65,6 +65,12 @@ jobs:
           $out = "dist/Mirrovex-$v-windows-x64"
           New-Item -ItemType Directory -Force -Path "$out/profiles" | Out-Null
           Copy-Item target/release/mirrovex.exe "$out/"
+          Invoke-WebRequest -Uri "https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/ffmpeg-win32-x64.gz" -OutFile "$out/ffmpeg.exe.gz"
+          $in = [IO.File]::OpenRead("$out/ffmpeg.exe.gz")
+          $gz = New-Object IO.Compression.GzipStream($in, [IO.Compression.CompressionMode]::Decompress)
+          $fs = [IO.File]::Create("$out/ffmpeg.exe")
+          $gz.CopyTo($fs); $fs.Close(); $gz.Close(); $in.Close()
+          Remove-Item "$out/ffmpeg.exe.gz"
           Copy-Item profiles/*.json "$out/profiles/"
           Copy-Item README.md, README.vi.md, LICENSE "$out/"
           Compress-Archive -Path $out -DestinationPath "dist/Mirrovex-$v-windows-x64.zip"
@@ -91,13 +97,13 @@ jobs:
           cat > notes.md <<EOF
           ## Install
 
-          - **macOS (14+)**: download **Mirrovex-$VERSION-macos.zip**, unpack \`Mirrovex.app\`, and install \`ffmpeg\` (\`brew install ffmpeg\`).
-          - **Windows (10/11 x64)**: download **Mirrovex-$VERSION-windows-x64.zip**, install **Apple Devices** (or iTunes) for the USB driver, and place \`ffmpeg.exe\` beside \`mirrovex.exe\` (or install \`winget install ffmpeg\`).
+          - **macOS (14+)**: download **Mirrovex-$VERSION-macos.zip**, unpack \`Mirrovex.app\`, and open it (\`ffmpeg\` is bundled).
+          - **Windows (10/11 x64)**: download **Mirrovex-$VERSION-windows-x64.zip**, install **Apple Devices** (or iTunes) for the USB driver, and run \`mirrovex.exe\` (\`ffmpeg.exe\` is bundled).
 
           ## Cài đặt
 
-          - **macOS (14+)**: tải **Mirrovex-$VERSION-macos.zip**, giải nén \`Mirrovex.app\`, và cài \`ffmpeg\` (\`brew install ffmpeg\`).
-          - **Windows (10/11 x64)**: tải **Mirrovex-$VERSION-windows-x64.zip**, cài **Apple Devices** (hoặc iTunes) để có driver USB, và đặt \`ffmpeg.exe\` cạnh \`mirrovex.exe\` (hoặc chạy \`winget install ffmpeg\`).
+          - **macOS (14+)**: tải **Mirrovex-$VERSION-macos.zip**, giải nén \`Mirrovex.app\` và mở app (đã tích hợp sẵn \`ffmpeg\`).
+          - **Windows (10/11 x64)**: tải **Mirrovex-$VERSION-windows-x64.zip**, cài **Apple Devices** (hoặc iTunes) để có driver USB, rồi chạy \`mirrovex.exe\` (đã tích hợp sẵn \`ffmpeg.exe\`).
           EOF
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" artifacts/*.zip --clobber
