@@ -15,6 +15,8 @@ idevice = { git = "https://github.com/jkcoxson/idevice", rev = "49e95846aede47a8
   "core_device",
   "core_device_proxy",
   "display_stream",
+  "mobile_image_mounter",
+  "tss",
   "rsd",
   "xpc",
   "tunnel_tcp_stack",

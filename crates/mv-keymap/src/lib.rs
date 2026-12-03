@@ -31,12 +31,21 @@ pub const POOL_FROM: usize = 2;
 pub const TAP_DURATION: Duration = Duration::from_millis(60);
 /// Joystick: hold the finger at the centre this long before dragging (Free Fire ignores a
 /// drag that starts at the same instant as the touch).
-pub const JOY_SETTLE: Duration = Duration::from_millis(50);
+pub const JOY_SETTLE: Duration = Duration::from_millis(22);
 /// ...then drag out over this long, in steps, like a thumb would.
-pub const JOY_DRAG: Duration = Duration::from_millis(48);
+pub const JOY_DRAG: Duration = Duration::from_millis(20);
 /// Camera: after landing at the anchor, hold still this long before following the mouse
 /// (same reason as [`JOY_SETTLE`]); motion meanwhile is kept and applied afterwards.
-pub const CAM_SETTLE: Duration = Duration::from_millis(35);
+pub const CAM_SETTLE: Duration = Duration::from_millis(8);
+/// Wait at the region edge briefly before releasing so iOS receives the edge move cleanly.
+pub const CAM_EDGE_HOLD: Duration = Duration::from_millis(5);
+/// Wait between lifting at the region edge and re-landing at anchor so iOS sees two
+/// distinct touches instead of a backward teleport across the screen.
+pub const CAM_RECENTER_GAP: Duration = Duration::from_millis(12);
+/// Silently lift and pre-park the camera finger back at the anchor after brief mouse idle.
+pub const CAM_IDLE_RECENTER: Duration = Duration::from_millis(120);
+const CAM_IDLE_DEADZONE: f32 = 0.06;
+const CAM_MAX_PENDING: f32 = 2.0;
 
 fn default_toggle_key() -> String {
     "Backquote".into()
@@ -138,7 +147,7 @@ impl Profile {
                     if !(u0..=u1).contains(&anchor[0]) || !(v0..=v1).contains(&anchor[1]) {
                         return Err("camera: anchor must be inside region".into());
                     }
-                    if sensitivity.iter().any(|s| !(*s > 0.0)) {
+                    if sensitivity.iter().any(|s| s.is_nan() || *s <= 0.0) {
                         return Err("camera: sensitivity must be > 0".into());
                     }
                 }
@@ -202,9 +211,13 @@ struct ButtonRt {
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum CamState {
     Up,
+    /// Moved to the region boundary; waits briefly before releasing so the edge move goes out first.
+    FinishingEdge { at: Instant, pending: [f32; 2] },
+    /// Finger lifted at the region edge; waits `CAM_RECENTER_GAP` before re-landing at anchor.
+    Recentering { at: Instant, pending: [f32; 2] },
     /// Finger resting on the anchor since `at`; `pending` = motion (view units) to apply.
     Landing { at: Instant, pending: [f32; 2] },
-    Down([f32; 2]),
+    Down { pos: [f32; 2], last_move: Instant },
 }
 
 #[derive(Debug, Clone)]
@@ -214,8 +227,8 @@ pub struct Engine {
     keys_down: HashSet<String>,
     joy: JoyPhase,
     cam: CamState,
-    /// Player tuning on top of the profile: sensitivity multiplier and axis inversion.
-    cam_scale: f32,
+    /// Player tuning on top of the profile: [horizontal, vertical] sensitivity multipliers and axis inversion.
+    cam_scale: [f32; 2],
     cam_invert: [bool; 2],
     buttons: Vec<ButtonRt>,
     /// Picture width / height. View units are fractions of each side, so a vertical offset
@@ -232,7 +245,7 @@ impl Engine {
             keys_down: HashSet::new(),
             joy: JoyPhase::Idle,
             cam: CamState::Up,
-            cam_scale: 1.0,
+            cam_scale: [1.0, 1.0],
             cam_invert: [false, false],
             buttons: vec![ButtonRt { slot: None, pressed_at: None }; n],
             aspect: 1.0,
@@ -275,9 +288,7 @@ impl Engine {
         self.keys_down.clear();
         self.joy = JoyPhase::Idle;
         self.cam = CamState::Up;
-        for b in &mut self.buttons {
-            *b = ButtonRt { slot: None, pressed_at: None };
-        }
+        self.buttons.fill(ButtonRt { slot: None, pressed_at: None });
     }
 
     /// A key or mouse button changed. Returns true if the profile uses it.
@@ -394,8 +405,16 @@ impl Engine {
     /// Player camera tuning: `scale` multiplies the profile sensitivity; `invert` flips
     /// [horizontal, vertical].
     pub fn set_camera_tuning(&mut self, scale: f32, invert: [bool; 2]) {
-        if scale.is_finite() && scale > 0.0 {
-            self.cam_scale = scale;
+        self.set_camera_tuning_xy(scale, scale, invert);
+    }
+
+    /// Player camera tuning with independent horizontal and vertical multipliers.
+    pub fn set_camera_tuning_xy(&mut self, scale_x: f32, scale_y: f32, invert: [bool; 2]) {
+        if scale_x.is_finite() && scale_x > 0.0 {
+            self.cam_scale[0] = scale_x;
+        }
+        if scale_y.is_finite() && scale_y > 0.0 {
+            self.cam_scale[1] = scale_y;
         }
         self.cam_invert = invert;
     }
@@ -407,13 +426,41 @@ impl Engine {
         })
     }
 
+    fn apply_camera_move(&mut self, from: [f32; 2], delta: [f32; 2], region: [f32; 4], now: Instant, t: &mut TouchState) {
+        let [u0, v0, u1, v1] = region;
+        let n = [from[0] + delta[0], from[1] + delta[1]];
+        if (u0..=u1).contains(&n[0]) && (v0..=v1).contains(&n[1]) {
+            if n != from {
+                self.put(t, CAMERA_SLOT, n);
+            }
+            self.cam = CamState::Down { pos: n, last_move: now };
+        } else {
+            // Move to the clamped edge first so none of the swipe before the wall is lost,
+            // then lift cleanly once that edge move has been sent.
+            let clamped = [n[0].clamp(u0, u1), n[1].clamp(v0, v1)];
+            let overflow = [
+                (n[0] - clamped[0]).clamp(-CAM_MAX_PENDING, CAM_MAX_PENDING),
+                (n[1] - clamped[1]).clamp(-CAM_MAX_PENDING, CAM_MAX_PENDING),
+            ];
+            if (clamped[0] - from[0]).abs() > 1e-4 || (clamped[1] - from[1]).abs() > 1e-4 {
+                self.put(t, CAMERA_SLOT, clamped);
+                self.cam = CamState::FinishingEdge { at: now, pending: overflow };
+            } else {
+                let _ = t.release(CAMERA_SLOT);
+                self.cam = CamState::Recentering { at: now, pending: overflow };
+            }
+        }
+    }
+
     /// Raw mouse motion (counts) while the mouse is captured.
     pub fn mouse_delta(&mut self, dx: f64, dy: f64, now: Instant, t: &mut TouchState) {
-        let Some((anchor, [u0, v0, u1, v1], sens)) = self.camera() else { return };
+        let Some((anchor, region, sens)) = self.camera() else { return };
         let sign = |inv: bool| if inv { -1.0 } else { 1.0 };
         let d = [
-            dx as f32 * sens[0] * self.cam_scale * sign(self.cam_invert[0]),
-            dy as f32 * sens[1] * self.cam_scale * self.aspect * sign(self.cam_invert[1]),
+            (dx as f32 * sens[0] * self.cam_scale[0] * sign(self.cam_invert[0]))
+                .clamp(-CAM_MAX_PENDING, CAM_MAX_PENDING),
+            (dy as f32 * sens[1] * self.cam_scale[1] * self.aspect * sign(self.cam_invert[1]))
+                .clamp(-CAM_MAX_PENDING, CAM_MAX_PENDING),
         ];
         match self.cam {
             CamState::Up => {
@@ -423,62 +470,100 @@ impl Engine {
                     self.cam = CamState::Landing { at: now, pending: d };
                 }
             }
-            CamState::Landing { at, pending } => {
-                self.cam = CamState::Landing { at, pending: [pending[0] + d[0], pending[1] + d[1]] };
-            }
-            CamState::Down(p) => {
-                let n = [p[0] + d[0], p[1] + d[1]];
-                if n[0] < u0 || n[0] > u1 || n[1] < v0 || n[1] > v1 {
-                    // Out of room: lift; the next motion lands at the anchor again.
+            CamState::FinishingEdge { at, pending } => {
+                let next_pending = [
+                    (pending[0] + d[0]).clamp(-CAM_MAX_PENDING, CAM_MAX_PENDING),
+                    (pending[1] + d[1]).clamp(-CAM_MAX_PENDING, CAM_MAX_PENDING),
+                ];
+                if !t.is_dirty() && now.saturating_duration_since(at) >= CAM_EDGE_HOLD {
                     let _ = t.release(CAMERA_SLOT);
-                    self.cam = CamState::Up;
+                    self.cam = CamState::Recentering { at: now, pending: next_pending };
                 } else {
-                    self.put(t, CAMERA_SLOT, n);
-                    self.cam = CamState::Down(n);
+                    self.cam = CamState::FinishingEdge { at, pending: next_pending };
                 }
             }
+            CamState::Recentering { at, pending } => {
+                let next_pending = [
+                    (pending[0] + d[0]).clamp(-CAM_MAX_PENDING, CAM_MAX_PENDING),
+                    (pending[1] + d[1]).clamp(-CAM_MAX_PENDING, CAM_MAX_PENDING),
+                ];
+                if t.is_free(CAMERA_SLOT) && now.saturating_duration_since(at) >= CAM_RECENTER_GAP {
+                    self.put(t, CAMERA_SLOT, anchor);
+                    self.cam = CamState::Landing { at: now, pending: next_pending };
+                } else {
+                    self.cam = CamState::Recentering { at, pending: next_pending };
+                }
+            }
+            CamState::Landing { at, pending } => {
+                let next_pending = [
+                    (pending[0] + d[0]).clamp(-CAM_MAX_PENDING, CAM_MAX_PENDING),
+                    (pending[1] + d[1]).clamp(-CAM_MAX_PENDING, CAM_MAX_PENDING),
+                ];
+                if now.saturating_duration_since(at) >= CAM_SETTLE {
+                    self.apply_camera_move(anchor, next_pending, region, now, t);
+                } else {
+                    self.cam = CamState::Landing { at, pending: next_pending };
+                }
+            }
+            CamState::Down { pos, .. } => self.apply_camera_move(pos, d, region, now, t),
         }
     }
 
     /// Call every loop iteration, after the previous touch frame went out.
     pub fn tick(&mut self, now: Instant, t: &mut TouchState) {
-        if let CamState::Landing { at, pending } = self.cam {
-            if now.saturating_duration_since(at) >= CAM_SETTLE {
-                if let Some((anchor, [u0, v0, u1, v1], _)) = self.camera() {
-                    let n = [
-                        (anchor[0] + pending[0]).clamp(u0, u1),
-                        (anchor[1] + pending[1]).clamp(v0, v1),
-                    ];
-                    if n != anchor {
-                        self.put(t, CAMERA_SLOT, n);
-                    }
-                    self.cam = CamState::Down(n);
-                }
-            }
+        if let CamState::FinishingEdge { at, pending } = self.cam
+            && !t.is_dirty()
+            && now.saturating_duration_since(at) >= CAM_EDGE_HOLD
+        {
+            let _ = t.release(CAMERA_SLOT);
+            self.cam = CamState::Recentering { at: now, pending };
+        }
+        if let CamState::Recentering { at, pending } = self.cam
+            && t.is_free(CAMERA_SLOT)
+            && now.saturating_duration_since(at) >= CAM_RECENTER_GAP
+            && let Some((anchor, _, _)) = self.camera()
+        {
+            self.put(t, CAMERA_SLOT, anchor);
+            self.cam = CamState::Landing { at: now, pending };
+        }
+        if let CamState::Landing { at, pending } = self.cam
+            && now.saturating_duration_since(at) >= CAM_SETTLE
+            && let Some((anchor, region, _)) = self.camera()
+        {
+            self.apply_camera_move(anchor, pending, region, now, t);
+        }
+        if let CamState::Down { pos, last_move } = self.cam
+            && now.saturating_duration_since(last_move) >= CAM_IDLE_RECENTER
+            && let Some((anchor, _, _)) = self.camera()
+            && ((pos[0] - anchor[0]).abs() > CAM_IDLE_DEADZONE
+                || (pos[1] - anchor[1]).abs() > CAM_IDLE_DEADZONE)
+        {
+            let _ = t.release(CAMERA_SLOT);
+            self.cam = CamState::Recentering { at: now, pending: [0.0, 0.0] };
         }
         match self.joy {
             JoyPhase::Waiting => self.update_joystick(now, t),
             JoyPhase::Starting(at) => {
                 let held = now.saturating_duration_since(at);
-                if held >= JOY_SETTLE {
-                    if let Some(target) = self.joystick_target() {
-                        let k = ((held - JOY_SETTLE).as_secs_f32() / JOY_DRAG.as_secs_f32()).min(1.0);
-                        let c = self.joystick_center();
-                        let p = [c[0] + (target[0] - c[0]) * k, c[1] + (target[1] - c[1]) * k];
-                        self.put(t, JOYSTICK_SLOT, p);
-                        if k >= 1.0 {
-                            self.joy = JoyPhase::Active;
-                        }
+                if held >= JOY_SETTLE
+                    && let Some(target) = self.joystick_target()
+                {
+                    let k = ((held - JOY_SETTLE).as_secs_f32() / JOY_DRAG.as_secs_f32()).min(1.0);
+                    let c = self.joystick_center();
+                    let p = [c[0] + (target[0] - c[0]) * k, c[1] + (target[1] - c[1]) * k];
+                    self.put(t, JOYSTICK_SLOT, p);
+                    if k >= 1.0 {
+                        self.joy = JoyPhase::Active;
                     }
                 }
             }
             _ => {}
         }
         for i in 0..self.buttons.len() {
-            if let (Control::Tap { .. }, Some(at)) = (&self.profile.controls[i], self.buttons[i].pressed_at) {
-                if now.duration_since(at) >= TAP_DURATION {
-                    self.lift_button(i, t);
-                }
+            if let (Control::Tap { .. }, Some(at)) = (&self.profile.controls[i], self.buttons[i].pressed_at)
+                && now.duration_since(at) >= TAP_DURATION
+            {
+                self.lift_button(i, t);
             }
         }
     }
@@ -625,9 +710,16 @@ mod tests {
         e.tick(t0 + CAM_SETTLE, &mut t);
         let f = t.frame();
         assert_eq!((f[0].identity, view(&f[0])), (1, (0.7, 0.45)), "settled motion applied");
-        e.mouse_delta(30.0, 0.0, t0, &mut t); // past u1 = 0.9
-        assert!(!t.frame()[0].touching);
-        e.mouse_delta(1.0, 0.0, t0, &mut t);
+        let t_edge = t0 + CAM_SETTLE;
+        e.mouse_delta(30.0, 0.0, t_edge, &mut t); // past u1 = 0.9
+        let f = t.frame();
+        assert_eq!((f[0].touching, view(&f[0])), (true, (0.9, 0.45)), "moves to clamped edge first");
+        e.tick(t_edge + CAM_EDGE_HOLD, &mut t);
+        assert!(!t.frame()[0].touching, "lifts after edge hold");
+        let t_lift = t_edge + CAM_EDGE_HOLD;
+        e.mouse_delta(1.0, 0.0, t_lift, &mut t);
+        assert!(!t.is_dirty(), "does not re-land before CAM_RECENTER_GAP");
+        e.mouse_delta(1.0, 0.0, t_lift + CAM_RECENTER_GAP, &mut t);
         assert_eq!(view(&t.frame()[0]), (0.6, 0.4));
     }
 
@@ -639,8 +731,73 @@ mod tests {
         e.mouse_delta(0.0, 0.0, t0, &mut t);
         t.frame();
         e.tick(t0 + CAM_SETTLE, &mut t);
-        e.mouse_delta(10.0, 10.0, t0, &mut t);
+        e.mouse_delta(10.0, 10.0, t0 + CAM_SETTLE, &mut t);
         assert_eq!(view(&t.frame()[0]), (0.55, 0.45));
+    }
+
+    #[test]
+    fn camera_recenter_preserves_overflow_motion() {
+        let (mut e, mut t) = engine();
+        let t0 = Instant::now();
+        e.mouse_delta(0.0, 0.0, t0, &mut t);
+        t.frame();
+        let t_down = t0 + CAM_SETTLE;
+        e.tick(t_down, &mut t);
+        e.mouse_delta(10.0, 0.0, t_down, &mut t); // 0.6 -> 0.7
+        t.frame();
+        // Move by 0.25 from 0.7 -> 0.95 -> hits u1 = 0.90, overflow = 0.05.
+        e.mouse_delta(25.0, 0.0, t_down, &mut t);
+        let f = t.frame();
+        assert_eq!((f[0].touching, view(&f[0])), (true, (0.9, 0.4)));
+        let t_lift = t_down + CAM_EDGE_HOLD;
+        e.tick(t_lift, &mut t);
+        assert!(!t.frame()[0].touching);
+        e.tick(t_lift + CAM_RECENTER_GAP / 2, &mut t);
+        assert!(!t.is_down(CAMERA_SLOT), "waits out gap before re-landing");
+        let t1 = t_lift + CAM_RECENTER_GAP;
+        e.tick(t1, &mut t);
+        assert_eq!(view(&t.frame()[0]), (0.6, 0.4), "re-lands at anchor after gap");
+        e.tick(t1 + CAM_SETTLE, &mut t);
+        assert_eq!(view(&t.frame()[0]), (0.65, 0.4), "applies overflow motion after settle");
+    }
+
+    #[test]
+    fn camera_idle_auto_recenters_and_pre_parks_at_anchor() {
+        let (mut e, mut t) = engine();
+        let t0 = Instant::now();
+        e.mouse_delta(0.0, 0.0, t0, &mut t);
+        t.frame();
+        let t_down = t0 + CAM_SETTLE;
+        e.tick(t_down, &mut t);
+        e.mouse_delta(20.0, 0.0, t_down, &mut t); // 0.6 -> 0.8 (away from anchor)
+        assert_eq!(view(&t.frame()[0]), (0.8, 0.4));
+
+        // Before idle threshold: stays down at 0.8.
+        e.tick(t_down + CAM_IDLE_RECENTER / 2, &mut t);
+        assert!(!t.is_dirty());
+
+        // At idle threshold: lifts to recenter.
+        let t_lift = t_down + CAM_IDLE_RECENTER;
+        e.tick(t_lift, &mut t);
+        assert!(!t.frame()[0].touching);
+
+        // After recenter gap: re-lands at anchor.
+        let t_land = t_lift + CAM_RECENTER_GAP;
+        e.tick(t_land, &mut t);
+        assert_eq!(view(&t.frame()[0]), (0.6, 0.4));
+
+        // After settle: settled at anchor, ready for instant 0ms motion on next flick.
+        let t_ready = t_land + CAM_SETTLE;
+        e.tick(t_ready, &mut t);
+        assert!(!t.is_dirty());
+
+        // Stays parked at anchor without endless re-centering.
+        e.tick(t_ready + CAM_IDLE_RECENTER * 2, &mut t);
+        assert!(!t.is_dirty());
+
+        // Next flick applies immediately without waiting for landing/settle.
+        e.mouse_delta(5.0, 0.0, t_ready + CAM_IDLE_RECENTER * 2, &mut t);
+        assert_eq!(view(&t.frame()[0]), (0.65, 0.4));
     }
 
     #[test]
@@ -698,8 +855,6 @@ mod tests {
 
     #[test]
     fn bundled_profiles_are_valid() {
-        for (name, json) in [("freefire", include_str!("../../../profiles/freefire.json"))] {
-            Profile::from_json(json).unwrap_or_else(|e| panic!("{name}: {e}"));
-        }
+        Profile::from_json(include_str!("../../../profiles/freefire.json")).unwrap_or_else(|e| panic!("freefire: {e}"));
     }
 }

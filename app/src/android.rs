@@ -3,6 +3,7 @@
 
 use std::{
     io::Read,
+    path::PathBuf,
     process::{Child, Command, Stdio},
     time::Duration,
 };
@@ -10,9 +11,63 @@ use std::{
 use mv_device::{Button, DeviceEvent, DeviceIo};
 use mv_touch::Contact;
 
+fn adb_path() -> PathBuf {
+    let bin = if cfg!(windows) { "adb.exe" } else { "adb" };
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        candidates.push(dir.join(bin));
+    }
+    for var in ["ANDROID_HOME", "ANDROID_SDK_ROOT"] {
+        if let Some(root) = std::env::var_os(var) {
+            candidates.push(PathBuf::from(root).join("platform-tools").join(bin));
+        }
+    }
+    if cfg!(windows) {
+        for var in ["LOCALAPPDATA", "USERPROFILE"] {
+            if let Some(dir) = std::env::var_os(var) {
+                let p = if var == "USERPROFILE" {
+                    PathBuf::from(dir).join("AppData").join("Local")
+                } else {
+                    PathBuf::from(dir)
+                };
+                candidates.push(p.join("Android").join("Sdk").join("platform-tools").join(bin));
+            }
+        }
+        candidates.push(PathBuf::from(r"C:\platform-tools\adb.exe"));
+    } else if cfg!(target_os = "macos") {
+        if let Some(home) = std::env::var_os("HOME") {
+            candidates.push(
+                PathBuf::from(home)
+                    .join("Library")
+                    .join("Android")
+                    .join("sdk")
+                    .join("platform-tools")
+                    .join(bin),
+            );
+        }
+        candidates.push(PathBuf::from("/opt/homebrew/bin/adb"));
+        candidates.push(PathBuf::from("/usr/local/bin/adb"));
+    } else if let Some(home) = std::env::var_os("HOME") {
+        candidates.push(
+            PathBuf::from(home)
+                .join("Android")
+                .join("Sdk")
+                .join("platform-tools")
+                .join(bin),
+        );
+    }
+
+    candidates
+        .into_iter()
+        .find(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from(bin))
+}
+
 fn adb() -> Command {
     #[allow(unused_mut)]
-    let mut cmd = Command::new("adb");
+    let mut cmd = Command::new(adb_path());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -36,23 +91,50 @@ fn output(args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+fn is_usb_serial(serial: &str) -> bool {
+    !serial.contains(':') && !serial.contains("._adb") && !serial.starts_with("emulator-")
+}
+
+fn parsed_usb_entries(list: &str) -> impl Iterator<Item = (&str, &str)> {
+    list.lines().filter_map(|line| {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("List of devices")
+            || trimmed.starts_with('*')
+        {
+            return None;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let serial = parts.next()?;
+        let state = parts.next()?;
+        is_usb_serial(serial).then_some((serial, state))
+    })
+}
+
 fn usb_devices(list: &str) -> Vec<&str> {
-    list.lines()
-        .skip(1)
-        .filter_map(|line| {
-            let (serial, state) = line.split_once('\t')?;
-            (state.split_whitespace().next() == Some("device") && state.contains("usb:"))
-                .then_some(serial)
-        })
+    parsed_usb_entries(list)
+        .filter_map(|(serial, state)| (state == "device").then_some(serial))
         .collect()
+}
+
+fn has_unauthorized_usb(list: &str) -> bool {
+    parsed_usb_entries(list).any(|(_, state)| state == "unauthorized")
 }
 
 fn device() -> Result<String, String> {
     let list = output(&["devices", "-l"])?;
     let mut devices = usb_devices(&list).into_iter();
-    let first = devices
-        .next()
-        .ok_or("no authorized Android device on USB; enable USB debugging and accept the prompt")?;
+    let Some(first) = devices.next() else {
+        if has_unauthorized_usb(&list) {
+            return Err(
+                "Android device unauthorized; unlock phone and tap Allow USB debugging".into(),
+            );
+        }
+        return Err(
+            "no authorized Android device on USB; enable USB debugging and accept the prompt"
+                .into(),
+        );
+    };
     if devices.next().is_some() {
         return Err("multiple Android devices connected; disconnect the others".into());
     }
@@ -222,10 +304,10 @@ fn session(io: &mut DeviceIo) -> Result<(), String> {
         if reader.is_finished() {
             return Err("Android screen stream ended".into());
         }
-        if let Ok(button) = io.buttons.try_recv() {
-            if button == Button::Home {
-                output(&["-s", &serial, "shell", "input", "keyevent", "KEYCODE_HOME"])?;
-            }
+        if let Ok(button) = io.buttons.try_recv()
+            && button == Button::Home
+        {
+            output(&["-s", &serial, "shell", "input", "keyevent", "KEYCODE_HOME"])?;
         }
         match io.touches.try_recv() {
             Ok(frame) => {
@@ -258,8 +340,19 @@ fn session(io: &mut DeviceIo) -> Result<(), String> {
 mod tests {
     #[test]
     fn selects_only_usb_devices() {
-        let list = "List of devices attached\nUSB123\tdevice usb:1 product:p model:m\n192.0.2.1:5555\tdevice product:p model:m\nUNTRUSTED\tunauthorized usb:2\n";
-        assert_eq!(super::usb_devices(list), ["USB123"]);
+        let list = concat!(
+            "* daemon not running; starting now at tcp:5037\n",
+            "* daemon started successfully\n",
+            "List of devices attached\n",
+            "R5CW70YRZKZ            device usb:1048576X product:b5qxeea model:SM_F731B device:b5q transport_id:79\n",
+            "R5CT1234ABC            device product:p model:m transport_id:2\n",
+            "192.168.1.50:5555      device product:p model:m\n",
+            "adb-R5C-xyz._adb-tls-connect._tcp\tdevice\n",
+            "emulator-5554          device\n",
+            "UNTRUSTED              unauthorized usb:2\n",
+        );
+        assert_eq!(super::usb_devices(list), ["R5CW70YRZKZ", "R5CT1234ABC"]);
+        assert!(super::has_unauthorized_usb(list));
     }
 
     #[test]

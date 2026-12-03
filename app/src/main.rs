@@ -29,6 +29,52 @@ fn system_font() -> Option<Vec<u8>> {
     candidates.iter().find_map(|p| std::fs::read(p).ok())
 }
 
+// Pure Dark tokens shared with Trilith, Olyvexis, iDesk and Vexlin.
+pub const PAGE: egui::Color32 = egui::Color32::from_rgb(0x00, 0x00, 0x00);
+pub const CARD: egui::Color32 = egui::Color32::from_rgb(0x10, 0x10, 0x10);
+pub const RAISED: egui::Color32 = egui::Color32::from_rgb(0x21, 0x21, 0x21);
+pub const CONTROL: egui::Color32 = egui::Color32::from_rgb(0x29, 0x29, 0x29);
+pub const HAIRLINE: egui::Color32 = egui::Color32::from_rgb(0x26, 0x26, 0x26);
+pub const ACCENT: egui::Color32 = egui::Color32::from_rgb(0x0A, 0x84, 0xFF);
+pub const ACCENT_LIGHT: egui::Color32 = egui::Color32::from_rgb(0x40, 0x9C, 0xFF);
+pub const GOOD: egui::Color32 = egui::Color32::from_rgb(0x30, 0xD1, 0x58);
+pub const WARN: egui::Color32 = egui::Color32::from_rgb(0xFF, 0x9F, 0x0A);
+pub const BAD: egui::Color32 = egui::Color32::from_rgb(0xFF, 0x45, 0x3A);
+pub const DIM: egui::Color32 = egui::Color32::from_rgb(0xAB, 0xAB, 0xAB);
+/// Radius scale (points): small controls, sections/windows, cards.
+pub const R_SMALL: u8 = 8;
+pub const R_SECTION: u8 = 16;
+pub const R_CARD: u8 = 22;
+
+fn pure_dark() -> egui::Visuals {
+    let mut v = egui::Visuals::dark();
+    v.panel_fill = CARD;
+    v.window_fill = CARD;
+    v.extreme_bg_color = PAGE;
+    v.faint_bg_color = RAISED;
+    v.code_bg_color = RAISED;
+    v.window_stroke = egui::Stroke::new(1.0_f32, HAIRLINE);
+    v.window_corner_radius = egui::CornerRadius::same(R_SECTION);
+    v.menu_corner_radius = egui::CornerRadius::same(R_SMALL);
+    v.hyperlink_color = ACCENT_LIGHT;
+    v.selection.bg_fill = ACCENT;
+    v.selection.stroke = egui::Stroke::new(1.0_f32, egui::Color32::WHITE);
+    v.warn_fg_color = WARN;
+    v.error_fg_color = BAD;
+    let w = &mut v.widgets;
+    w.noninteractive.bg_fill = CARD;
+    w.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, HAIRLINE);
+    w.noninteractive.fg_stroke.color = DIM;
+    for (state, fill) in [(&mut w.inactive, RAISED), (&mut w.hovered, CONTROL), (&mut w.active, ACCENT), (&mut w.open, CONTROL)] {
+        state.bg_fill = fill;
+        state.weak_bg_fill = fill;
+    }
+    for state in [&mut w.noninteractive, &mut w.inactive, &mut w.hovered, &mut w.active, &mut w.open] {
+        state.corner_radius = egui::CornerRadius::same(R_SMALL);
+    }
+    v
+}
+
 fn setup_style(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
     if let Some(bytes) = system_font() {
@@ -38,7 +84,7 @@ fn setup_style(ctx: &egui::Context) {
         }
     }
     ctx.set_fonts(fonts);
-    ctx.set_visuals(egui::Visuals::dark());
+    ctx.set_visuals(pure_dark());
     ctx.style_mut(|s| {
         s.spacing.button_padding = egui::vec2(10.0, 5.0);
         s.spacing.item_spacing = egui::vec2(8.0, 6.0);
@@ -53,8 +99,11 @@ fn main() -> eframe::Result<()> {
             .with_title("Mirrovex")
             .with_app_id("dev.kryvanta.mirrovex")
             .with_inner_size([1100.0, 560.0])
-            .with_min_inner_size([520.0, 320.0]),
-        vsync: true,
+            .with_min_inner_size([520.0, 320.0])
+            .with_icon(
+                eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).expect("bundled icon is a valid PNG"),
+            ),
+        vsync: false,
         ..Default::default()
     };
     eframe::run_native(

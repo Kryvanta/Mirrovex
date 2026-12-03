@@ -2,13 +2,13 @@
 //! settings and log panels, and all input-to-touch handling.
 
 use std::{
-    sync::mpsc,
+    sync::{atomic::Ordering, mpsc},
     thread,
     time::{Duration, Instant},
 };
 
 use eframe::egui::{
-    self, Align2, Color32, ColorImage, CornerRadius, CursorGrab, Event, FontId, Key, Mesh, Modifiers, Pos2, Rect,
+    self, Align2, Color32, CornerRadius, CursorGrab, Event, FontId, Key, Mesh, Modifiers, Pos2, Rect,
     RichText, Sense, Stroke, TextureHandle, TextureOptions, Vec2, ViewportCommand,
 };
 use mv_device::{Button, DeviceEvent, DeviceIo};
@@ -21,11 +21,14 @@ use crate::{decoder, editor, logbuf};
 
 /// While a finger is held, re-send the report at least this often.
 const HOLD_RESEND: Duration = Duration::from_millis(16);
+/// Throttle pure move-only HID updates to at most ~250 Hz while sending presses/releases at once.
+const MOVE_MIN_INTERVAL: Duration = Duration::from_millis(4);
 const BUNDLED_PROFILE: &str = include_str!("../../profiles/freefire.json");
 const SETTINGS_KEY: &str = "mirrovex.settings";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Quality {
+    Fast,
     Low,
     Medium,
     Native,
@@ -41,6 +44,7 @@ pub enum DeviceKind {
 impl Quality {
     fn max_height(self) -> Option<u32> {
         match self {
+            Quality::Fast => Some(960),
             Quality::Low => Some(1280),
             Quality::Medium => Some(1920),
             Quality::Native => None,
@@ -48,11 +52,20 @@ impl Quality {
     }
     fn label(self) -> &'static str {
         match self {
+            Quality::Fast => "Nhanh (960): ít trễ nhất",
             Quality::Low => "Thấp (1280): máy yếu",
             Quality::Medium => "Vừa (1920)",
             Quality::Native => "Gốc: nét nhất",
         }
     }
+}
+
+fn default_one() -> f32 {
+    1.0
+}
+
+fn default_hw_decode() -> bool {
+    cfg!(target_os = "macos")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -63,25 +76,31 @@ pub struct Settings {
     #[serde(default)]
     pub version: u32,
     pub camera_scale: f32,
+    #[serde(default = "default_one")]
+    pub camera_y_scale: f32,
     pub invert_x: bool,
     pub invert_y: bool,
     pub quality: Quality,
+    #[serde(default = "default_hw_decode")]
+    pub hw_decode: bool,
     pub device: DeviceKind,
     pub overlay: bool,
     /// `None` = bundled Free Fire profile.
     pub profile_path: Option<String>,
 }
 
-const SETTINGS_VERSION: u32 = 2;
+const SETTINGS_VERSION: u32 = 3;
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
             version: SETTINGS_VERSION,
             camera_scale: 1.0,
+            camera_y_scale: 1.0,
             invert_x: false,
             invert_y: false,
-            quality: Quality::Medium,
+            quality: if cfg!(windows) { Quality::Fast } else { Quality::Medium },
+            hw_decode: default_hw_decode(),
             device: DeviceKind::Iphone,
             overlay: true,
             profile_path: None,
@@ -91,10 +110,15 @@ impl Default for Settings {
 
 impl Settings {
     /// v1 shipped with both camera axes inverted by default - wrong; drop that.
+    /// v3 defaults Windows to Fast + CPU decode to avoid D3D11VA PCIe readback latency.
     fn migrate(mut self) -> Self {
         if self.version < 2 {
             self.invert_x = false;
             self.invert_y = false;
+        }
+        if self.version < 3 && cfg!(windows) {
+            self.hw_decode = false;
+            self.quality = Quality::Fast;
         }
         self.version = SETTINGS_VERSION;
         self
@@ -112,8 +136,10 @@ pub struct MirrovexApp {
     touch_tx: Option<tmpsc::UnboundedSender<Vec<Contact>>>,
     button_tx: Option<tmpsc::UnboundedSender<Button>>,
     frames: Option<decoder::SharedFrame>,
+    decode_ms: Option<decoder::SharedLatencyMs>,
     _decoder: Option<decoder::Decoder>,
     quality_running: Quality,
+    hw_decode_running: bool,
     device_running: DeviceKind,
 
     // device state
@@ -137,6 +163,7 @@ pub struct MirrovexApp {
     engine: Engine,
     profile_error: Option<String>,
     game_mode: bool,
+    game_mode_at: Instant,
     prev_mods: Modifiers,
 
     // panels
@@ -176,11 +203,10 @@ impl MirrovexApp {
                 (load_profile(None).expect("bundled profile"), Some(e))
             }
         };
-        let mut engine = Engine::new(profile);
-        engine.set_camera_tuning(settings.camera_scale, [settings.invert_x, settings.invert_y]);
         let mut app = Self {
             logs,
             quality_running: settings.quality,
+            hw_decode_running: settings.hw_decode,
             device_running: settings.device,
             settings,
             fatal: None,
@@ -188,6 +214,7 @@ impl MirrovexApp {
             touch_tx: None,
             button_tx: None,
             frames: None,
+            decode_ms: None,
             _decoder: None,
             ready: false,
             status: "Đang khởi động…".into(),
@@ -202,16 +229,24 @@ impl MirrovexApp {
             fps: 0,
             fps_t: Instant::now(),
             mouse_down: false,
-            engine,
+            engine: Engine::new(profile),
             profile_error,
             game_mode: false,
+            game_mode_at: Instant::now(),
             prev_mods: Modifiers::NONE,
             show_settings: false,
             show_log: false,
             editor: None,
         };
+        app.apply_camera_tuning();
         app.start_backend(&cc.egui_ctx);
         app
+    }
+
+    fn apply_camera_tuning(&mut self) {
+        let sx = self.settings.camera_scale;
+        let sy = sx * self.settings.camera_y_scale;
+        self.engine.set_camera_tuning_xy(sx, sy, [self.settings.invert_x, self.settings.invert_y]);
     }
 
     fn start_backend(&mut self, ctx: &egui::Context) {
@@ -220,15 +255,22 @@ impl MirrovexApp {
             return;
         }
         self.fatal = None;
-        let (video_tx, video_rx) = mpsc::channel::<Vec<u8>>();
+        let (video_tx, video_rx) = mpsc::sync_channel::<Vec<u8>>(4);
         let (touch_tx, touch_rx) = tmpsc::unbounded_channel::<Vec<Contact>>();
         let (event_tx, event_rx) = mpsc::channel::<DeviceEvent>();
         let (button_tx, button_rx) = tmpsc::unbounded_channel::<Button>();
         let codec = match self.settings.device { DeviceKind::Iphone => decoder::Codec::Hevc, DeviceKind::Android => decoder::Codec::H264 };
-        match decoder::spawn(video_rx, self.settings.quality.max_height(), codec) {
-            Ok((d, frames)) => {
+        match decoder::spawn(
+            video_rx,
+            self.settings.quality.max_height(),
+            codec,
+            self.settings.hw_decode,
+            ctx.clone(),
+        ) {
+            Ok((d, frames, latency_ms)) => {
                 self._decoder = Some(d);
                 self.frames = Some(frames);
+                self.decode_ms = Some(latency_ms);
             }
             Err(e) => {
                 self.fatal = Some(format!("Không chạy được ffmpeg: {e:#}"));
@@ -236,6 +278,7 @@ impl MirrovexApp {
             }
         }
         self.quality_running = self.settings.quality;
+        self.hw_decode_running = self.settings.hw_decode;
         self.device_running = self.settings.device;
         let io = DeviceIo { video: video_tx, touches: touch_rx, buttons: button_rx, events: event_tx };
         let repaint = ctx.clone();
@@ -250,6 +293,26 @@ impl MirrovexApp {
         self.events = Some(event_rx);
         self.touch_tx = Some(touch_tx);
         self.button_tx = Some(button_tx);
+    }
+
+    fn restart_backend(&mut self, ctx: &egui::Context) {
+        self.set_game_mode(ctx, false);
+        self.lift_all();
+        self.events = None;
+        self.touch_tx = None;
+        self.button_tx = None;
+        self._decoder = None;
+        self.frames = None;
+        self.decode_ms = None;
+        self.texture = None;
+        self.ready = false;
+        self.status_is_error = false;
+        self.native_size = [0, 0];
+        self.video_rect = None;
+        self.orientation = Orientation::Portrait;
+        self.touches = TouchState::new();
+        self.status = "Đang tìm điện thoại...".into();
+        self.start_backend(ctx);
     }
 
     // ---------------------------------------------------------------- device + touches
@@ -311,14 +374,18 @@ impl MirrovexApp {
         self.flush_touches();
     }
 
-    /// Send the touch state if it changed, or re-send it while a finger is held.
+    /// Send the touch state if urgent (press/release), dirty and past the move interval,
+    /// or held past the keep-alive interval.
     fn flush_touches(&mut self) {
         let Some(tx) = &self.touch_tx else { return };
         if !self.ready {
             return;
         }
-        let holding = self.touches.active_count() > 0 && self.last_sent.elapsed() >= HOLD_RESEND;
-        if self.touches.is_dirty() || holding {
+        let elapsed = self.last_sent.elapsed();
+        let send = self.touches.is_urgent()
+            || (self.touches.is_dirty() && elapsed >= MOVE_MIN_INTERVAL)
+            || (self.touches.active_count() > 0 && elapsed >= HOLD_RESEND);
+        if send {
             let _ = tx.send(self.touches.frame());
             self.last_sent = Instant::now();
         }
@@ -340,7 +407,10 @@ impl MirrovexApp {
         }
         self.lift_all();
         self.game_mode = on;
+        self.game_mode_at = Instant::now();
         // Windows cannot lock the cursor in place; confining it still delivers raw motion.
+        // Hide before grabbing on entry (and ungrab before showing on exit) so Windows clips to the
+        // center pixel immediately.
         let grab = if !on {
             CursorGrab::None
         } else if cfg!(target_os = "macos") {
@@ -348,8 +418,14 @@ impl MirrovexApp {
         } else {
             CursorGrab::Confined
         };
-        ctx.send_viewport_cmd(ViewportCommand::CursorGrab(grab));
-        ctx.send_viewport_cmd(ViewportCommand::CursorVisible(!on));
+        if on {
+            ctx.send_viewport_cmd(ViewportCommand::CursorVisible(false));
+            ctx.send_viewport_cmd(ViewportCommand::CursorGrab(grab));
+        } else {
+            ctx.send_viewport_cmd(ViewportCommand::CursorGrab(grab));
+            ctx.send_viewport_cmd(ViewportCommand::CursorVisible(true));
+        }
+        ctx.send_viewport_cmd(ViewportCommand::IMEAllowed(!on));
         log::info!("game mode {}", if on { "ON" } else { "off" });
     }
 
@@ -375,11 +451,10 @@ impl MirrovexApp {
     fn poll_frame(&mut self, ctx: &egui::Context) {
         let Some(frames) = &self.frames else { return };
         let Some(frame) = frames.lock().unwrap().take() else { return };
-        let size = [frame.width, frame.height];
-        let image = ColorImage { size, pixels: frame.pixels };
+        let size = frame.image.size;
         match &mut self.texture {
-            Some(t) => t.set(image, TextureOptions::LINEAR),
-            None => self.texture = Some(ctx.load_texture("iphone", image, TextureOptions::LINEAR)),
+            Some(t) => t.set(frame.image, TextureOptions::LINEAR),
+            None => self.texture = Some(ctx.load_texture("iphone", frame.image, TextureOptions::LINEAR)),
         }
         if size != self.native_size {
             self.native_size = size;
@@ -403,12 +478,13 @@ impl MirrovexApp {
     }
 
     /// Mouse = finger 0 outside game mode. Raw events, so a press and release in one frame
-    /// still become a tap.
+    /// still become a tap; consecutive moves collapse into a single HID update.
     fn mouse_touch(&mut self, ctx: &egui::Context) {
         if !self.ready || self.game_mode || self.editor.is_some() {
             return;
         }
         let events = ctx.input(|i| i.events.clone());
+        let mut moved = false;
         for ev in events {
             match ev {
                 Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, .. } => {
@@ -419,13 +495,14 @@ impl MirrovexApp {
                         log::debug!("touch down ({:.3},{:.3}) -> ({},{})", p.u, p.v, d.x, d.y);
                         let _ = self.touches.set(0, d);
                         self.mouse_down = true;
+                        moved = false;
                         self.flush_touches();
                     }
                 }
                 Event::PointerMoved(pos) if self.mouse_down => {
                     if let Some(p) = self.view_point(pos, true) {
                         let _ = self.touches.set(0, self.orientation.view_to_device(p));
-                        self.flush_touches();
+                        moved = true;
                     }
                 }
                 Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, .. }
@@ -436,15 +513,20 @@ impl MirrovexApp {
                     }
                     let _ = self.touches.release(0);
                     self.mouse_down = false;
+                    moved = false;
                     self.flush_touches();
                 }
                 Event::PointerGone if self.mouse_down => {
                     let _ = self.touches.release(0);
                     self.mouse_down = false;
+                    moved = false;
                     self.flush_touches();
                 }
                 _ => {}
             }
+        }
+        if moved {
+            self.flush_touches();
         }
     }
 
@@ -479,17 +561,23 @@ impl MirrovexApp {
         egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 let (dot, text) = if self.ready {
-                    (Color32::from_rgb(60, 200, 110), self.status.clone())
+                    (crate::GOOD, self.status.clone())
                 } else if self.status_is_error || self.fatal.is_some() {
-                    (Color32::from_rgb(230, 80, 70), self.status.clone())
+                    (crate::BAD, self.status.clone())
                 } else {
-                    (Color32::from_rgb(240, 180, 60), self.status.clone())
+                    (crate::WARN, self.status.clone())
                 };
                 let (r, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
                 ui.painter().circle_filled(r.center(), 5.0, dot);
                 ui.label(RichText::new(text).strong());
                 if self.ready {
-                    ui.label(RichText::new(format!("{} fps", self.fps)).weak());
+                    let ms = self.decode_ms.as_ref().map(|a| a.load(Ordering::Relaxed)).unwrap_or(0);
+                    let stats = if ms > 0 {
+                        format!("{} fps - {} ms", self.fps, ms)
+                    } else {
+                        format!("{} fps", self.fps)
+                    };
+                    ui.label(RichText::new(stats).weak());
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -544,7 +632,9 @@ impl MirrovexApp {
                 ui.selectable_value(&mut self.settings.device, DeviceKind::Iphone, "iPhone");
                 ui.selectable_value(&mut self.settings.device, DeviceKind::Android, "Android");
             });
-            if self.settings.device != self.device_running { ui.label("Áp dụng khi mở lại Mirrovex."); }
+            if self.settings.device != self.device_running {
+                self.restart_backend(ctx);
+            }
             if self.settings.device == DeviceKind::Android {
                 ui.label("Android dùng ADB: hỗ trợ chạm và vuốt một ngón; chưa hỗ trợ game mode hoặc đa điểm.");
             }
@@ -556,24 +646,27 @@ impl MirrovexApp {
                 None => "Profile có sẵn trong app".into(),
             });
             ui.horizontal(|ui| {
-                if ui.button("Mở file JSON…").clicked() {
-                    if let Some(path) = rfd::FileDialog::new().add_filter("Profile Mirrovex", &["json"]).pick_file() {
-                        let path = path.display().to_string();
-                        self.apply_profile(Some(path));
-                    }
+                if ui.button("Mở file JSON…").clicked()
+                    && let Some(path) = rfd::FileDialog::new().add_filter("Profile Mirrovex", &["json"]).pick_file()
+                {
+                    let path = path.display().to_string();
+                    self.apply_profile(Some(path));
                 }
                 if self.settings.profile_path.is_some() && ui.button("Về Free Fire mặc định").clicked() {
                     self.apply_profile(None);
                 }
             });
             if let Some(e) = &self.profile_error {
-                ui.colored_label(Color32::from_rgb(230, 80, 70), e);
+                ui.colored_label(crate::BAD, e);
             }
 
             ui.add_space(8.0);
             ui.heading("Camera (chuột)");
             let mut changed = ui
-                .add(egui::Slider::new(&mut self.settings.camera_scale, 0.1..=3.0).logarithmic(true).text("Độ nhạy"))
+                .add(egui::Slider::new(&mut self.settings.camera_scale, 0.1..=8.0).logarithmic(true).text("Độ nhạy"))
+                .changed();
+            changed |= ui
+                .add(egui::Slider::new(&mut self.settings.camera_y_scale, 0.2..=3.0).logarithmic(true).text("Tỉ lệ trục dọc (Y)"))
                 .changed();
             ui.horizontal(|ui| {
                 changed |= ui.checkbox(&mut self.settings.invert_x, "Đảo trục ngang").changed();
@@ -581,11 +674,12 @@ impl MirrovexApp {
             });
             if ui.small_button("Mặc định").clicked() {
                 let d = Settings::default();
-                (self.settings.camera_scale, self.settings.invert_x, self.settings.invert_y) = (d.camera_scale, d.invert_x, d.invert_y);
+                (self.settings.camera_scale, self.settings.camera_y_scale, self.settings.invert_x, self.settings.invert_y) =
+                    (d.camera_scale, d.camera_y_scale, d.invert_x, d.invert_y);
                 changed = true;
             }
             if changed {
-                self.engine.set_camera_tuning(self.settings.camera_scale, [self.settings.invert_x, self.settings.invert_y]);
+                self.apply_camera_tuning();
             }
 
             ui.add_space(8.0);
@@ -593,12 +687,14 @@ impl MirrovexApp {
             egui::ComboBox::from_label("Độ nét")
                 .selected_text(self.settings.quality.label())
                 .show_ui(ui, |ui| {
-                    for q in [Quality::Low, Quality::Medium, Quality::Native] {
+                    for q in [Quality::Fast, Quality::Low, Quality::Medium, Quality::Native] {
                         ui.selectable_value(&mut self.settings.quality, q, q.label());
                     }
                 });
-            if self.settings.quality != self.quality_running {
-                ui.colored_label(Color32::from_rgb(240, 180, 60), "Áp dụng khi mở lại Mirrovex.");
+            ui.checkbox(&mut self.settings.hw_decode, "Giải mã bằng GPU (HW)")
+                .on_hover_text("Tắt trên Windows để giảm trễ đọc ngược GPU; bật nếu CPU yếu");
+            if self.settings.quality != self.quality_running || self.settings.hw_decode != self.hw_decode_running {
+                self.restart_backend(ctx);
             }
             if self.native_size[0] > 0 {
                 ui.label(RichText::new(format!("Đang giải mã {}×{}", self.native_size[0], self.native_size[1])).weak());
@@ -630,7 +726,7 @@ impl MirrovexApp {
                 log::info!("profile: {}", p.name);
                 self.lift_all();
                 self.engine = Engine::new(p);
-                self.engine.set_camera_tuning(self.settings.camera_scale, [self.settings.invert_x, self.settings.invert_y]);
+                self.apply_camera_tuning();
                 self.engine.set_orientation(self.orientation, &mut self.touches);
                 self.update_aspect();
                 self.settings.profile_path = path;
@@ -682,8 +778,8 @@ impl MirrovexApp {
             egui::ScrollArea::vertical().stick_to_bottom(true).auto_shrink([false, false]).show(ui, |ui| {
                 for (level, line) in self.logs.snapshot() {
                     let c = match level {
-                        log::Level::Error => Color32::from_rgb(230, 80, 70),
-                        log::Level::Warn => Color32::from_rgb(240, 180, 60),
+                        log::Level::Error => crate::BAD,
+                        log::Level::Warn => crate::WARN,
                         _ => ui.visuals().text_color(),
                     };
                     ui.label(RichText::new(line).monospace().small().color(c));
@@ -693,14 +789,14 @@ impl MirrovexApp {
     }
 
     fn picture(&mut self, ctx: &egui::Context) {
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(Color32::from_rgb(12, 12, 14))).show(ctx, |ui| {
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(crate::PAGE)).show(ctx, |ui| {
             let avail = ui.max_rect();
             if let Some(msg) = &self.fatal {
                 let msg = msg.clone();
                 ui.allocate_new_ui(egui::UiBuilder::new().max_rect(avail.shrink(40.0)), |ui| {
                     ui.vertical_centered(|ui| {
                         ui.add_space(avail.height() * 0.25);
-                        ui.label(RichText::new("Chưa chạy được").size(22.0).color(Color32::from_rgb(240, 180, 60)));
+                        ui.label(RichText::new("Chưa chạy được").size(22.0).color(crate::WARN));
                         ui.add_space(8.0);
                         ui.label(RichText::new(msg).size(15.0));
                         ui.add_space(12.0);
@@ -719,7 +815,7 @@ impl MirrovexApp {
                     let (vw, vh) = (2622.0, 1206.0);
                     let s = (avail.width() / vw).min(avail.height() / vh);
                     let rect = Rect::from_center_size(avail.center(), Vec2::new(vw * s, vh * s));
-                    ui.painter().rect_filled(rect, CornerRadius::same(18), Color32::from_rgb(34, 36, 42));
+                    ui.painter().rect_filled(rect, CornerRadius::same(crate::R_CARD), crate::RAISED);
                     ui.painter().text(rect.center(), Align2::CENTER_CENTER, "Chưa có hình thiết bị - vẫn sửa phím được", FontId::proportional(16.0), Color32::from_gray(120));
                     self.video_rect = Some(rect);
                     ed.picture_input(ui, rect);
@@ -757,7 +853,7 @@ impl MirrovexApp {
                 let text = format!("Chế độ game: {toggle} hoặc Esc để thả chuột");
                 let galley = ui.painter().layout_no_wrap(text, FontId::proportional(14.0), Color32::WHITE);
                 let r = Rect::from_center_size(Pos2::new(rect.center().x, rect.top() + 18.0), galley.size() + Vec2::new(18.0, 8.0));
-                ui.painter().rect_filled(r, CornerRadius::same(8), Color32::from_black_alpha(170));
+                ui.painter().rect_filled(r, CornerRadius::same(crate::R_SMALL), Color32::from_black_alpha(170));
                 ui.painter().galley(r.center() - galley.size() / 2.0, galley, Color32::WHITE);
             }
         });
@@ -773,12 +869,23 @@ impl MirrovexApp {
                 ui.add_space(16.0);
                 ui.label(RichText::new("Cần có:").strong());
                 let requirements = if self.device_running == DeviceKind::Android {
-                    ["Cáp USB và điện thoại Android đã mở khoá", "Bật Gỡ lỗi USB và chấp nhận máy tính", "Đã cài Android Platform Tools (adb)"]
+                    ["Cáp USB vào máy tính", "Mở khoá điện thoại và bật Gỡ lỗi USB"]
                 } else {
-                    ["Cáp USB, iPhone mở khoá và đã bấm Tin cậy", "iOS 27 trở lên, đã bật Chế độ nhà phát triển", if cfg!(windows) { "Đã cài Apple Devices hoặc iTunes" } else { "Finder thấy iPhone" }]
+                    ["Cắm cáp USB vào máy tính", "Mở khoá iPhone và bấm Tin cậy"]
                 };
                 for line in requirements {
                     ui.label(line);
+                }
+                if cfg!(windows) && self.device_running == DeviceKind::Iphone && self.status.contains("driver USB iPhone") {
+                    ui.add_space(10.0);
+                    if ui.button("Cài driver USB iPhone").clicked() {
+                        spawn_winget_install(&["--id", "9NP83LWLPZ9K", "--source", "msstore"]);
+                    }
+                } else if cfg!(windows) && self.device_running == DeviceKind::Android && self.status.contains("cài ADB") {
+                    ui.add_space(10.0);
+                    if ui.button("Cài ADB (Android)").clicked() {
+                        spawn_winget_install(&["--id", "Google.PlatformTools"]);
+                    }
                 }
             });
         });
@@ -789,7 +896,7 @@ impl MirrovexApp {
         for m in self.engine.markers() {
             let c = Pos2::new(rect.min.x + m.pos[0] * rect.width(), rect.min.y + m.pos[1] * rect.height());
             let (fg, bg) = if m.active {
-                (Color32::from_rgb(70, 240, 130), Color32::from_rgba_unmultiplied(20, 80, 40, 170))
+                (crate::GOOD, Color32::from_rgba_unmultiplied(48, 209, 88, 60))
             } else {
                 (Color32::from_rgba_unmultiplied(255, 255, 255, 220), Color32::from_black_alpha(140))
             };
@@ -812,41 +919,63 @@ impl MirrovexApp {
     }
 }
 
+fn spawn_winget_install(pkg_args: &[&str]) {
+    let mut args = vec!["/C", "start", "", "winget", "install"];
+    args.extend_from_slice(pkg_args);
+    args.extend_from_slice(&["--accept-package-agreements", "--accept-source-agreements"]);
+    let _ = std::process::Command::new("cmd").args(args).spawn();
+}
+
 /// Device-layer status lines (English, technical) to what the player should do.
 fn translate_status(s: &str) -> String {
     let l = s.to_lowercase();
-    if l.contains("looking for android") {
-        "Đang tìm điện thoại Android qua USB...".into()
-    } else if l.contains("starting android screen stream") {
-        "Đang bắt đầu phản chiếu Android...".into()
-    } else if l.contains("cannot start adb") {
-        "Không chạy được adb - cài Android Platform Tools và mở lại Mirrovex".into()
+    if l.contains("cannot start adb") {
+        if cfg!(windows) {
+            "Cần cài ADB để kết nối Android (chỉ cài 1 lần)".into()
+        } else {
+            "Chưa tìm thấy adb - cài Android Platform Tools".into()
+        }
+    } else if l.contains("unauthorized") {
+        "Chưa cấp quyền trên điện thoại - mở khoá máy và bấm Cho phép gỡ lỗi USB".into()
     } else if l.contains("no authorized android device") {
-        "Chưa thấy Android qua USB - bật Gỡ lỗi USB và chấp nhận máy tính".into()
+        "Chưa thấy Android - mở khoá máy và bật Gỡ lỗi USB".into()
     } else if l.contains("multiple android devices") {
         "Có nhiều điện thoại Android qua USB - chỉ giữ một thiết bị".into()
     } else if l.contains("android screen stream ended") {
-        "Luồng màn hình Android đã dừng".into()
-    } else if l.contains("looking for iphone") {
-        "Đang tìm iPhone qua USB…".into()
-    } else if l.contains("opening coredevice") {
-        "Đang mở kết nối…".into()
-    } else if l.contains("starting screen stream") {
-        "Đang bắt đầu phản chiếu…".into()
+        "Luồng màn hình đã dừng".into()
+    } else if l.contains("looking for iphone") || l.contains("looking for android") {
+        "Đang tìm điện thoại...".into()
+    } else if l.contains("opening coredevice")
+        || l.contains("starting screen stream")
+        || l.contains("starting android screen stream")
+        || l.contains("downloading developer disk image")
+        || l.contains("developer disk image mounted")
+    {
+        "Đang kết nối...".into()
+    } else if l.contains("mounting developer disk image") {
+        if let (Some(a), Some(b)) = (s.find('('), s.find(')'))
+            && a < b
+        {
+            format!("Đang kết nối ({})...", &s[a + 1..b])
+        } else {
+            "Đang kết nối...".into()
+        }
     } else if l.contains("cannot reach usbmuxd") {
         if cfg!(windows) {
-            "Chưa có dịch vụ Apple: cài Apple Devices (Microsoft Store) hoặc iTunes".into()
+            "Cần cài driver USB iPhone (chỉ cài 1 lần)".into()
         } else {
-            "Không kết nối được dịch vụ usbmuxd của macOS".into()
+            "Không kết nối được dịch vụ USB của macOS".into()
         }
     } else if l.contains("no iphone on usb") {
-        "Chưa thấy iPhone: cắm cáp, mở khoá máy và bấm \"Tin cậy\"".into()
-    } else if l.contains("coredevice proxy failed") {
-        "iPhone chưa bật Chế độ nhà phát triển (hoặc iOS quá cũ)".into()
-    } else if l.contains("no displayservice") {
-        "iPhone chưa mount Developer Disk Image: cắm vào Mac chạy Mirrovex một lần".into()
+        "Cắm cáp USB, mở khoá iPhone và bấm Tin cậy".into()
+    } else if l.contains("coredevice proxy failed")
+        || l.contains("no displayservice")
+        || l.contains("ddi download failed")
+        || l.contains("ddi mount failed")
+    {
+        "Chưa kết nối được iPhone - mở khoá máy, kiểm tra cáp và mạng".into()
     } else if l.contains("no video for") {
-        "Mất hình: iPhone bị khoá hoặc rút cáp".into()
+        "Mất hình - kiểm tra iPhone có bị khoá hoặc lỏng cáp không".into()
     } else {
         s.to_string()
     }
@@ -883,34 +1012,69 @@ impl eframe::App for MirrovexApp {
 
         let mut leave = false;
         let now = Instant::now();
+        let ready = self.ready;
+        if ready {
+            self.engine.tick(now, &mut self.touches);
+        }
+        let ignore_motion = self.game_mode_at.elapsed() < Duration::from_millis(40);
+        let touch_tx = self.touch_tx.clone();
+        let mut pending_dx = 0.0_f64;
+        let mut pending_dy = 0.0_f64;
+        let last_sent = &mut self.last_sent;
+        let flush_now = |touches: &mut TouchState, ls: &mut Instant| {
+            if let Some(tx) = touch_tx.as_ref()
+                && ready
+                && (touches.is_urgent()
+                    || (touches.is_dirty() && now.saturating_duration_since(*ls) >= MOVE_MIN_INTERVAL))
+            {
+                let _ = tx.send(touches.frame());
+                *ls = now;
+            }
+        };
+        flush_now(&mut self.touches, last_sent);
+        let flush_pending_mouse =
+            |dx: &mut f64, dy: &mut f64, engine: &mut Engine, touches: &mut TouchState, ls: &mut Instant| {
+                if (*dx != 0.0 || *dy != 0.0) && ready {
+                    engine.mouse_delta(*dx, *dy, now, touches);
+                    flush_now(touches, ls);
+                }
+                *dx = 0.0;
+                *dy = 0.0;
+            };
         raw.events.retain(|ev| match ev {
             Event::Key { key, physical_key, pressed, repeat, .. } => {
                 if !*repeat {
+                    flush_pending_mouse(&mut pending_dx, &mut pending_dy, &mut self.engine, &mut self.touches, last_sent);
                     let name = key_name(physical_key.unwrap_or(*key));
                     if *pressed && (name == toggle || *key == Key::Escape) {
                         leave = true;
-                    } else if !leave {
-                        self.game_key(&name, *pressed);
+                    } else if !leave && ready {
+                        self.engine.key(&name, *pressed, now, &mut self.touches);
+                        flush_now(&mut self.touches, last_sent);
                     }
                 }
                 false
             }
             Event::PointerButton { button, pressed, .. } => {
+                flush_pending_mouse(&mut pending_dx, &mut pending_dy, &mut self.engine, &mut self.touches, last_sent);
                 let name = match button {
                     egui::PointerButton::Primary => Some("MouseLeft"),
                     egui::PointerButton::Secondary => Some("MouseRight"),
                     egui::PointerButton::Middle => Some("MouseMiddle"),
                     _ => None,
                 };
-                if let Some(n) = name {
-                    self.game_key(n, *pressed);
+                if let Some(n) = name
+                    && ready
+                {
+                    self.engine.key(n, *pressed, now, &mut self.touches);
+                    flush_now(&mut self.touches, last_sent);
                 }
                 false
             }
             Event::MouseMoved(d) => {
-                if self.ready {
-                    self.engine.mouse_delta(d.x as f64, d.y as f64, now, &mut self.touches);
-                    self.flush_touches();
+                if !ignore_motion {
+                    pending_dx += d.x as f64;
+                    pending_dy += d.y as f64;
                 }
                 false
             }
@@ -918,9 +1082,10 @@ impl eframe::App for MirrovexApp {
                 leave = true;
                 true
             }
-            Event::Text(_) | Event::PointerMoved(_) | Event::MouseWheel { .. } | Event::Copy | Event::Cut | Event::Paste(_) => false,
+            Event::Text(_) | Event::Ime(_) | Event::PointerMoved(_) | Event::MouseWheel { .. } | Event::Copy | Event::Cut | Event::Paste(_) => false,
             _ => true,
         });
+        flush_pending_mouse(&mut pending_dx, &mut pending_dy, &mut self.engine, &mut self.touches, last_sent);
         if leave {
             self.set_game_mode(ctx, false);
         }
@@ -944,7 +1109,11 @@ impl eframe::App for MirrovexApp {
         self.settings_window(ctx);
         self.editor_panel(ctx);
         self.picture(ctx);
-        ctx.request_repaint();
+        if self.game_mode {
+            ctx.request_repaint_after(Duration::from_millis(4));
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        }
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {

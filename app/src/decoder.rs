@@ -5,25 +5,31 @@
 //! P4 replaces this with in-process VideoToolbox / Media Foundation decoding.
 
 use std::{
+    collections::VecDeque,
     io::{BufRead, BufReader, Read, Write},
     path::PathBuf,
     process::{Child, Command, Stdio},
-    sync::{Arc, Mutex, mpsc},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU32, Ordering},
+        mpsc,
+    },
     thread,
+    time::Instant,
 };
 
 use anyhow::{Context, Result, bail};
-use eframe::egui::Color32;
+use eframe::egui::{self, ColorImage};
 
 /// A decoded frame in the device's native buffer orientation.
 pub struct Frame {
-    pub width: usize,
-    pub height: usize,
-    pub pixels: Vec<Color32>,
+    pub image: ColorImage,
 }
 
 /// Newest decoded frame, taken (moved out) by the GUI - never a queue.
 pub type SharedFrame = Arc<Mutex<Option<Frame>>>;
+/// Latest measured decode+pipe latency in milliseconds (HEVC AU in -> RGB frame out).
+pub type SharedLatencyMs = Arc<AtomicU32>;
 
 pub struct Decoder {
     child: Child,
@@ -39,15 +45,41 @@ impl Drop for Decoder {
     }
 }
 
-/// `ffmpeg` next to our executable wins (drop `ffmpeg.exe` beside `mirrovex.exe` on Windows),
-/// otherwise whatever is on PATH.
+/// `ffmpeg` next to our executable wins, followed by bundle Resources, Homebrew/WinGet standard
+/// locations (macOS Finder/Launchpad strips `PATH`), and finally `PATH`.
 fn ffmpeg_path() -> PathBuf {
     let name = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
-    std::env::current_exe()
-        .ok()
-        .and_then(|e| e.parent().map(|d| d.join(name)))
-        .filter(|p| p.is_file())
-        .unwrap_or_else(|| name.into())
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        candidates.push(dir.join(name));
+        if cfg!(target_os = "macos")
+            && let Some(contents) = dir.parent()
+        {
+            candidates.push(contents.join("Resources").join(name));
+        }
+    }
+    if cfg!(windows) {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            candidates.push(
+                PathBuf::from(local)
+                    .join("Microsoft")
+                    .join("WinGet")
+                    .join("Links")
+                    .join(name),
+            );
+        }
+        candidates.push(PathBuf::from(r"C:\ffmpeg\bin\ffmpeg.exe"));
+    } else if cfg!(target_os = "macos") {
+        candidates.push(PathBuf::from("/opt/homebrew/bin/ffmpeg"));
+        candidates.push(PathBuf::from("/usr/local/bin/ffmpeg"));
+        candidates.push(PathBuf::from("/opt/local/bin/ffmpeg"));
+    }
+    candidates
+        .into_iter()
+        .find(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from(name))
 }
 
 fn command() -> Command {
@@ -75,20 +107,39 @@ fn hwaccel() -> &'static [&'static str] {
 
 /// Start ffmpeg. `video` yields Annex-B chunks. `max_height` scales the picture down
 /// to at most that many rows; `None` keeps the stream's own size.
-pub fn spawn(video: mpsc::Receiver<Vec<u8>>, max_height: Option<u32>, codec: Codec) -> Result<(Decoder, SharedFrame)> {
+pub fn spawn(
+    video: mpsc::Receiver<Vec<u8>>,
+    max_height: Option<u32>,
+    codec: Codec,
+    hw_decode: bool,
+    repaint: egui::Context,
+) -> Result<(Decoder, SharedFrame, SharedLatencyMs)> {
+    log::info!("decoder mode: hwaccel={hw_decode}, max_height={max_height:?}");
     let mut args: Vec<String> = ["-hide_banner", "-loglevel", "info", "-nostats"].iter().map(|s| s.to_string()).collect();
-    args.extend(hwaccel().iter().map(|s| s.to_string()));
+    if hw_decode {
+        args.extend(hwaccel().iter().map(|s| s.to_string()));
+    }
     let format = match codec { Codec::Hevc => "hevc", Codec::H264 => "h264" };
     args.extend(
-        ["-flags", "low_delay", "-probesize", "65536", "-analyzeduration", "0", "-f", format, "-i", "pipe:0"]
-            .iter()
-            .map(|s| s.to_string()),
+        [
+            "-flags", "low_delay",
+            "-flags2", "fast",
+            "-thread_type", "slice",
+            "-probesize", "4096",
+            "-analyzeduration", "0",
+            "-f", format,
+            "-i", "pipe:0",
+        ]
+        .iter()
+        .map(|s| s.to_string()),
     );
     if let Some(h) = max_height {
-        args.extend(["-vf".to_string(), format!("scale=-2:'min({h},ih)':flags=bicubic")]);
+        args.extend(["-vf".to_string(), format!("scale=-2:'min({h},ih)':flags=fast_bilinear")]);
     }
     args.extend(
-        ["-fps_mode", "passthrough", "-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1"].iter().map(|s| s.to_string()),
+        ["-flush_packets", "1", "-fps_mode", "passthrough", "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"]
+            .iter()
+            .map(|s| s.to_string()),
     );
 
     let mut child = command()
@@ -103,6 +154,9 @@ pub fn spawn(video: mpsc::Receiver<Vec<u8>>, max_height: Option<u32>, codec: Cod
     let mut stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
 
+    let timestamps: Arc<Mutex<VecDeque<Instant>>> = Arc::new(Mutex::new(VecDeque::with_capacity(8)));
+    let ts_in = timestamps.clone();
+
     // MV_DUMP=path.h265 tees the exact Annex-B stream fed to the decoder (debugging).
     let mut dump = std::env::var("MV_DUMP").ok().and_then(|p| std::fs::File::create(p).ok());
     thread::Builder::new().name("ffmpeg-in".into()).spawn(move || {
@@ -113,6 +167,13 @@ pub fn spawn(video: mpsc::Receiver<Vec<u8>>, max_height: Option<u32>, codec: Cod
             if stdin.write_all(&buf).and_then(|_| stdin.flush()).is_err() {
                 break;
             }
+            if matches!(codec, Codec::Hevc) {
+                let mut q = ts_in.lock().unwrap();
+                if q.len() >= 8 {
+                    q.pop_front();
+                }
+                q.push_back(Instant::now());
+            }
         }
     })?;
 
@@ -121,15 +182,17 @@ pub fn spawn(video: mpsc::Receiver<Vec<u8>>, max_height: Option<u32>, codec: Cod
     thread::Builder::new().name("ffmpeg-log".into()).spawn(move || {
         let mut sent = false;
         for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-            if !sent && line.contains("Video: rawvideo") {
-                if let Some(sz) = parse_size(&line) {
-                    let _ = size_tx.send(sz);
-                    sent = true;
-                    continue;
-                }
+            if !sent && line.contains("Video: rawvideo")
+                && let Some(sz) = parse_size(&line)
+            {
+                let _ = size_tx.send(sz);
+                sent = true;
+                continue;
             }
             if line.contains("rror") {
                 log::warn!("ffmpeg: {line}");
+            } else if line.contains("hwaccel") || line.contains("Using device") {
+                log::info!("ffmpeg: {line}");
             } else {
                 log::debug!("ffmpeg: {line}");
             }
@@ -138,20 +201,29 @@ pub fn spawn(video: mpsc::Receiver<Vec<u8>>, max_height: Option<u32>, codec: Cod
 
     let slot: SharedFrame = Arc::new(Mutex::new(None));
     let out = slot.clone();
+    let latency_ms: SharedLatencyMs = Arc::new(AtomicU32::new(0));
+    let latency_out = latency_ms.clone();
+    let ts_out = timestamps;
     thread::Builder::new().name("ffmpeg-out".into()).spawn(move || {
         let Ok((w, h)) = size_rx.recv() else { return };
         log::info!("decoder output {w}x{h}");
-        let mut bytes = vec![0u8; w * h * 4];
+        let mut bytes = vec![0u8; w * h * 3];
         let mut seq = 0u64;
         while stdout.read_exact(&mut bytes).is_ok() {
             seq += 1;
-            let pixels = bytes.chunks_exact(4).map(|p| Color32::from_rgb(p[0], p[1], p[2])).collect();
-            *out.lock().unwrap() = Some(Frame { width: w, height: h, pixels });
+            if matches!(codec, Codec::Hevc)
+                && let Some(sent_at) = ts_out.lock().unwrap().pop_front()
+            {
+                latency_out.store(sent_at.elapsed().as_millis().min(9999) as u32, Ordering::Relaxed);
+            }
+            let image = ColorImage::from_rgb([w, h], &bytes);
+            *out.lock().unwrap() = Some(Frame { image });
+            repaint.request_repaint();
         }
         log::info!("decoder stopped after {seq} frames");
     })?;
 
-    Ok((Decoder { child }, slot))
+    Ok((Decoder { child }, slot, latency_ms))
 }
 
 fn parse_size(line: &str) -> Option<(usize, usize)> {

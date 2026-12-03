@@ -135,11 +135,12 @@ enum SlotState {
 pub struct TouchState {
     slots: [SlotState; MAX_CONTACTS],
     dirty: bool,
+    urgent: bool,
 }
 
 impl Default for TouchState {
     fn default() -> Self {
-        Self { slots: [SlotState::Free; MAX_CONTACTS], dirty: false }
+        Self { slots: [SlotState::Free; MAX_CONTACTS], dirty: false, urgent: false }
     }
 }
 
@@ -157,8 +158,15 @@ impl TouchState {
     /// Put a finger down (or move it, if already down) in `slot`.
     pub fn set(&mut self, slot: usize, pos: DevicePoint) -> Result<(), TouchError> {
         let s = self.slots.get_mut(slot).ok_or(TouchError::BadSlot(slot))?;
+        if *s == SlotState::Down(pos) {
+            return Ok(());
+        }
+        let was_down = matches!(*s, SlotState::Down(_));
         *s = SlotState::Down(pos);
         self.dirty = true;
+        if !was_down {
+            self.urgent = true;
+        }
         Ok(())
     }
 
@@ -168,6 +176,7 @@ impl TouchState {
         if let SlotState::Down(p) = *s {
             *s = SlotState::Releasing(p);
             self.dirty = true;
+            self.urgent = true;
         }
         Ok(())
     }
@@ -205,6 +214,11 @@ impl TouchState {
         self.dirty
     }
 
+    /// True if a press or release happened since the last [`frame`](Self::frame).
+    pub fn is_urgent(&self) -> bool {
+        self.urgent
+    }
+
     /// Contacts for the next report. Fingers still down are included every time (the device
     /// needs them to keep holding); fingers lifted since the last frame appear once as releases.
     pub fn frame(&mut self) -> Vec<Contact> {
@@ -220,6 +234,7 @@ impl TouchState {
             }
         }
         self.dirty = false;
+        self.urgent = false;
         out
     }
 }
@@ -283,5 +298,30 @@ mod tests {
         assert_eq!(t.free_slot(0), Err(TouchError::NoFreeSlot));
         t.frame();
         assert_eq!(t.free_slot(0), Ok(2));
+    }
+
+    #[test]
+    fn urgent_tracks_press_and_release_and_skips_same_coord() {
+        let mut t = TouchState::new();
+        t.set(0, dp(10, 10)).unwrap();
+        assert!(t.is_dirty() && t.is_urgent());
+        t.frame();
+        assert!(!t.is_dirty() && !t.is_urgent());
+
+        // Same coordinate is a no-op.
+        t.set(0, dp(10, 10)).unwrap();
+        assert!(!t.is_dirty() && !t.is_urgent());
+
+        // Moving a held finger marks dirty, not urgent.
+        t.set(0, dp(12, 10)).unwrap();
+        assert!(t.is_dirty() && !t.is_urgent());
+        t.frame();
+        assert!(!t.is_dirty() && !t.is_urgent());
+
+        // Releasing marks both dirty and urgent.
+        t.release(0).unwrap();
+        assert!(t.is_dirty() && t.is_urgent());
+        t.frame();
+        assert!(!t.is_dirty() && !t.is_urgent());
     }
 }

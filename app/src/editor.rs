@@ -296,34 +296,34 @@ impl Editor {
     pub fn picture_input(&mut self, ui: &mut egui::Ui, rect: Rect) {
         let resp = ui.interact(rect, ui.id().with("editor-picture"), egui::Sense::click_and_drag());
         let to_view = |p: Pos2| [(p.x - rect.min.x) / rect.width(), (p.y - rect.min.y) / rect.height()];
-        if resp.drag_started() {
-            if let Some(p) = resp.interact_pointer_pos() {
-                self.dragging = self.hit(rect, p);
-                if self.dragging.is_some() {
-                    self.selected = self.dragging;
-                }
+        if resp.drag_started()
+            && let Some(p) = resp.interact_pointer_pos()
+        {
+            self.dragging = self.hit(rect, p);
+            if self.dragging.is_some() {
+                self.selected = self.dragging;
             }
         }
-        if resp.dragged() {
-            if let (Some(i), Some(p)) = (self.dragging, resp.interact_pointer_pos()) {
-                set_pos(&mut self.profile.controls[i], to_view(p));
-                self.dirty = true;
-            }
+        if resp.dragged()
+            && let (Some(i), Some(p)) = (self.dragging, resp.interact_pointer_pos())
+        {
+            set_pos(&mut self.profile.controls[i], to_view(p));
+            self.dirty = true;
         }
         if resp.drag_stopped() {
             self.dragging = None;
         }
-        if resp.clicked() && self.capture.is_none() {
-            if let Some(p) = resp.interact_pointer_pos() {
-                match self.hit(rect, p) {
-                    Some(i) => self.selected = Some(i),
-                    None => {
-                        self.profile.controls.push(Control::Tap { key: String::new(), pos: to_view(p) });
-                        let i = self.profile.controls.len() - 1;
-                        self.selected = Some(i);
-                        self.capture = Some(Slot::Button(i));
-                        self.dirty = true;
-                    }
+        if resp.clicked() && self.capture.is_none()
+            && let Some(p) = resp.interact_pointer_pos()
+        {
+            match self.hit(rect, p) {
+                Some(i) => self.selected = Some(i),
+                None => {
+                    self.profile.controls.push(Control::Tap { key: String::new(), pos: to_view(p) });
+                    let i = self.profile.controls.len() - 1;
+                    self.selected = Some(i);
+                    self.capture = Some(Slot::Button(i));
+                    self.dirty = true;
                 }
             }
         }
@@ -336,8 +336,8 @@ impl Editor {
             let p = pos_of(c);
             let at = Pos2::new(rect.min.x + p[0] * rect.width(), rect.min.y + p[1] * rect.height());
             let selected = self.selected == Some(i);
-            let fg = if selected { Color32::from_rgb(255, 210, 60) } else { Color32::WHITE };
-            let bg = if selected { Color32::from_rgba_unmultiplied(90, 70, 0, 200) } else { Color32::from_black_alpha(160) };
+            let fg = if selected { crate::ACCENT_LIGHT } else { Color32::WHITE };
+            let bg = if selected { Color32::from_rgba_unmultiplied(10, 132, 255, 70) } else { Color32::from_black_alpha(160) };
             let stroke = Stroke::new(if selected { 2.5_f32 } else { 1.5_f32 }, fg);
             match c {
                 Control::Joystick { radius, up, left, down, right, .. } => {
@@ -380,7 +380,7 @@ impl Editor {
         };
         let g = painter.layout_no_wrap(hint.into(), FontId::proportional(14.0), Color32::WHITE);
         let r = Rect::from_center_size(Pos2::new(rect.center().x, rect.top() + 18.0), g.size() + Vec2::new(18.0, 8.0));
-        painter.rect_filled(r, CornerRadius::same(8), Color32::from_rgba_unmultiplied(120, 80, 0, 220));
+        painter.rect_filled(r, CornerRadius::same(crate::R_SMALL), Color32::from_rgba_unmultiplied(10, 132, 255, 220));
         painter.galley(r.center() - g.size() / 2.0, g, Color32::WHITE);
     }
 
@@ -435,7 +435,7 @@ impl Editor {
             }
         });
         if let Some((ok, m)) = &self.message {
-            ui.colored_label(if *ok { Color32::from_rgb(70, 220, 120) } else { Color32::from_rgb(240, 90, 80) }, m);
+            ui.colored_label(if *ok { crate::GOOD } else { crate::BAD }, m);
         }
         ui.separator();
 
@@ -521,7 +521,7 @@ impl Editor {
                 }
             }
         }
-        if ui.button(RichText::new("Xoá").color(Color32::from_rgb(240, 110, 100))).clicked() {
+        if ui.button(RichText::new("Xoá").color(crate::BAD)).clicked() {
             self.profile.controls.remove(i);
             self.selected = None;
             self.capture = None;
