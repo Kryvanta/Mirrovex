@@ -18,10 +18,10 @@
 
 | | You need |
 | --- | --- |
-| iPhone | iOS 27+, **Developer Mode** on, trust this computer |
+| iPhone | iOS 27+, **Developer Mode** on, trust this computer, internet on first run to fetch & sign the Developer Disk Image (cached in `%APPDATA%\Mirrovex\ddi` on Windows or `~/Library/Application Support/Mirrovex/ddi` on macOS; no Mac or Xcode required) |
 | Android | USB debugging enabled and authorized, Android Platform Tools (`adb`) on PATH |
-| macOS | macOS 14+, `brew install ffmpeg` |
-| Windows | Windows 10/11, the **Apple Devices** app (or iTunes) for the USB driver, `winget install ffmpeg` or `ffmpeg.exe` next to `mirrovex.exe` |
+| macOS | macOS 14+ (`Mirrovex.app` bundles `ffmpeg`; building from source uses `/opt/homebrew/bin/ffmpeg` via `brew install ffmpeg`) |
+| Windows | Windows 10/11, the **Apple Devices** app (or iTunes) for the USB driver (`ffmpeg.exe` is bundled in release zips) |
 
 ## Build and run
 

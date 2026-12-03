@@ -18,10 +18,10 @@
 
 | | Cần có |
 | --- | --- |
-| iPhone | iOS 27+, bật **Developer Mode**, tin cậy máy tính này |
+| iPhone | iOS 27+, bật **Developer Mode**, tin cậy máy tính này, có mạng lần đầu để tự tải và ký Developer Disk Image (lưu đệm ở `%APPDATA%\Mirrovex\ddi` trên Windows hoặc `~/Library/Application Support/Mirrovex/ddi` trên macOS; không cần Mac hay Xcode) |
 | Android | Bật Gỡ lỗi USB, chấp nhận máy tính, cài Android Platform Tools (`adb`) trong PATH |
-| macOS | macOS 14+, `brew install ffmpeg` |
-| Windows | Windows 10/11, app **Apple Devices** (hoặc iTunes) để có driver USB, `winget install ffmpeg` hoặc đặt `ffmpeg.exe` cạnh `mirrovex.exe` |
+| macOS | macOS 14+ (`Mirrovex.app` tích hợp sẵn `ffmpeg`; chạy từ source tự tìm `/opt/homebrew/bin/ffmpeg` qua `brew install ffmpeg`) |
+| Windows | Windows 10/11, app **Apple Devices** (hoặc iTunes) để có driver USB (`ffmpeg.exe` tích hợp sẵn trong bản zip) |
 
 ## Build và chạy
 
