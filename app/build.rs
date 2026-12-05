@@ -13,7 +13,9 @@ fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let ico_path = manifest_dir.join("assets").join("icon.ico");
     if !ico_path.exists() {
-        println!("cargo:warning=missing assets/icon.ico; Windows binary will have no embedded icon");
+        println!(
+            "cargo:warning=missing assets/icon.ico; Windows binary will have no embedded icon"
+        );
         return;
     }
 
@@ -24,7 +26,11 @@ fn main() {
     fs::write(&rc_path, format!("1 ICON \"{escaped}\"\n")).expect("write icon.rc");
 
     let windres = env::var("WINDRES").unwrap_or_else(|_| {
-        if Command::new("x86_64-w64-mingw32-windres").arg("--version").output().is_ok() {
+        if Command::new("x86_64-w64-mingw32-windres")
+            .arg("--version")
+            .output()
+            .is_ok()
+        {
             "x86_64-w64-mingw32-windres".to_string()
         } else {
             "windres".to_string()
@@ -47,7 +53,9 @@ fn main() {
             println!("cargo:warning={windres} exited with {s}; Windows binary will have no icon");
         }
         Err(e) => {
-            println!("cargo:warning=failed to run {windres}: {e}; Windows binary will have no icon");
+            println!(
+                "cargo:warning=failed to run {windres}: {e}; Windows binary will have no icon"
+            );
         }
     }
 }

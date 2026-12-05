@@ -13,8 +13,7 @@
 //! moving and looking always have a finger). A slot is reused only after its release has been
 //! sent (`TouchState::is_free`), so a lift and the next press never merge into one move.
 //!
-//! The engine only does what the player does - one key, one finger. No macros, no automatic
-//! firing, no recoil compensation.
+//! Macros are finite sequences of taps triggered by one key press.
 
 use std::{
     collections::HashSet,
@@ -87,20 +86,40 @@ pub enum Control {
     /// Mouse motion drags a finger that starts at `anchor`; when it leaves `region`
     /// ([u0, v0, u1, v1]) it is lifted and put back at `anchor`. `sensitivity` is view units per
     /// mouse count, [horizontal, vertical].
-    Camera { anchor: [f32; 2], region: [f32; 4], sensitivity: [f32; 2] },
+    Camera {
+        anchor: [f32; 2],
+        region: [f32; 4],
+        sensitivity: [f32; 2],
+    },
     /// Finger down while the key is held.
     Hold { key: String, pos: [f32; 2] },
     /// Short tap on key press (finger up after [`TAP_DURATION`]), regardless of how long the key is held.
     Tap { key: String, pos: [f32; 2] },
     /// First press puts the finger down, second press lifts it.
     Toggle { key: String, pos: [f32; 2] },
+    /// A finite sequence of taps. Each delay is measured from the previous tap's release.
+    Macro { key: String, steps: Vec<MacroStep> },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MacroStep {
+    pub pos: [f32; 2],
+    #[serde(default)]
+    pub delay_ms: u32,
 }
 
 impl Control {
     /// Key(s) this control listens to.
     pub fn keys(&self) -> Vec<&str> {
         match self {
-            Control::Joystick { up, left, down, right, walk_key, .. } => {
+            Control::Joystick {
+                up,
+                left,
+                down,
+                right,
+                walk_key,
+                ..
+            } => {
                 let mut k = vec![up.as_str(), left.as_str(), down.as_str(), right.as_str()];
                 if let Some(w) = walk_key {
                     k.push(w);
@@ -108,7 +127,10 @@ impl Control {
                 k
             }
             Control::Camera { .. } => vec![],
-            Control::Hold { key, .. } | Control::Tap { key, .. } | Control::Toggle { key, .. } => vec![key],
+            Control::Hold { key, .. }
+            | Control::Tap { key, .. }
+            | Control::Toggle { key, .. }
+            | Control::Macro { key, .. } => vec![key],
         }
     }
 }
@@ -123,21 +145,38 @@ impl Profile {
     pub fn validate(&self) -> Result<(), String> {
         let in01 = |v: f32| (0.0..=1.0).contains(&v);
         let pt = |p: &[f32; 2], what: &str| {
-            if in01(p[0]) && in01(p[1]) { Ok(()) } else { Err(format!("{what}: position {p:?} outside 0..1")) }
+            if in01(p[0]) && in01(p[1]) {
+                Ok(())
+            } else {
+                Err(format!("{what}: position {p:?} outside 0..1"))
+            }
         };
         let mut joysticks = 0;
         let mut cameras = 0;
         let mut used = HashSet::new();
         for c in &self.controls {
             match c {
-                Control::Joystick { center, radius, walk_scale, .. } => {
+                Control::Joystick {
+                    center,
+                    radius,
+                    walk_scale,
+                    ..
+                } => {
                     joysticks += 1;
                     pt(center, "joystick")?;
-                    if !(*radius > 0.0 && *radius < 0.5) || !(*walk_scale > 0.0 && *walk_scale <= 1.0) {
-                        return Err("joystick: radius must be in (0, 0.5), walk_scale in (0, 1]".into());
+                    if !(*radius > 0.0 && *radius < 0.5)
+                        || !(*walk_scale > 0.0 && *walk_scale <= 1.0)
+                    {
+                        return Err(
+                            "joystick: radius must be in (0, 0.5), walk_scale in (0, 1]".into()
+                        );
                     }
                 }
-                Control::Camera { anchor, region, sensitivity } => {
+                Control::Camera {
+                    anchor,
+                    region,
+                    sensitivity,
+                } => {
                     cameras += 1;
                     pt(anchor, "camera anchor")?;
                     let [u0, v0, u1, v1] = *region;
@@ -151,8 +190,21 @@ impl Profile {
                         return Err("camera: sensitivity must be > 0".into());
                     }
                 }
-                Control::Hold { pos, key } | Control::Tap { pos, key } | Control::Toggle { pos, key } => {
+                Control::Hold { pos, key }
+                | Control::Tap { pos, key }
+                | Control::Toggle { pos, key } => {
                     pt(pos, key)?;
+                }
+                Control::Macro { key, steps } => {
+                    if steps.is_empty() || steps.len() > 32 {
+                        return Err(format!("macro {key}: expected 1..32 steps"));
+                    }
+                    for step in steps {
+                        pt(&step.pos, key)?;
+                        if step.delay_ms > 10_000 {
+                            return Err(format!("macro {key}: delay must be at most 10000 ms"));
+                        }
+                    }
                 }
             }
             for k in c.keys() {
@@ -165,7 +217,10 @@ impl Profile {
             }
         }
         if !key_name_is_known(&self.toggle_key) || used.contains(&self.toggle_key) {
-            return Err(format!("toggle_key {:?} unknown or already bound", self.toggle_key));
+            return Err(format!(
+                "toggle_key {:?} unknown or already bound",
+                self.toggle_key
+            ));
         }
         if joysticks > 1 || cameras > 1 {
             return Err("at most one joystick and one camera".into());
@@ -208,16 +263,46 @@ struct ButtonRt {
     pressed_at: Option<Instant>,
 }
 
+#[derive(Debug, Clone, Copy)]
+enum MacroPhase {
+    Idle,
+    Waiting {
+        step: usize,
+        due: Instant,
+    },
+    Down {
+        step: usize,
+        at: Instant,
+    },
+    Releasing {
+        step: usize,
+        at: Instant,
+        slot: usize,
+    },
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum CamState {
     Up,
     /// Moved to the region boundary; waits briefly before releasing so the edge move goes out first.
-    FinishingEdge { at: Instant, pending: [f32; 2] },
+    FinishingEdge {
+        at: Instant,
+        pending: [f32; 2],
+    },
     /// Finger lifted at the region edge; waits `CAM_RECENTER_GAP` before re-landing at anchor.
-    Recentering { at: Instant, pending: [f32; 2] },
+    Recentering {
+        at: Instant,
+        pending: [f32; 2],
+    },
     /// Finger resting on the anchor since `at`; `pending` = motion (view units) to apply.
-    Landing { at: Instant, pending: [f32; 2] },
-    Down { pos: [f32; 2], last_move: Instant },
+    Landing {
+        at: Instant,
+        pending: [f32; 2],
+    },
+    Down {
+        pos: [f32; 2],
+        last_move: Instant,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -231,6 +316,7 @@ pub struct Engine {
     cam_scale: [f32; 2],
     cam_invert: [bool; 2],
     buttons: Vec<ButtonRt>,
+    macros: Vec<MacroPhase>,
     /// Picture width / height. View units are fractions of each side, so a vertical offset
     /// must be scaled by this to cover the same on-screen distance as a horizontal one.
     aspect: f32,
@@ -247,7 +333,14 @@ impl Engine {
             cam: CamState::Up,
             cam_scale: [1.0, 1.0],
             cam_invert: [false, false],
-            buttons: vec![ButtonRt { slot: None, pressed_at: None }; n],
+            buttons: vec![
+                ButtonRt {
+                    slot: None,
+                    pressed_at: None
+                };
+                n
+            ],
+            macros: vec![MacroPhase::Idle; n],
             aspect: 1.0,
         }
     }
@@ -258,6 +351,29 @@ impl Engine {
 
     pub fn toggle_key(&self) -> &str {
         &self.profile.toggle_key
+    }
+
+    /// Short-lived gesture transitions need a faster UI tick than steady held contacts.
+    pub fn needs_fast_tick(&self) -> bool {
+        matches!(self.joy, JoyPhase::Waiting | JoyPhase::Starting(_))
+            || matches!(
+                self.cam,
+                CamState::FinishingEdge { .. }
+                    | CamState::Recentering { .. }
+                    | CamState::Landing { .. }
+            )
+            || self
+                .macros
+                .iter()
+                .any(|phase| !matches!(phase, MacroPhase::Idle))
+            || self
+                .profile
+                .controls
+                .iter()
+                .zip(&self.buttons)
+                .any(|(control, button)| {
+                    matches!(control, Control::Tap { .. }) && button.pressed_at.is_some()
+                })
     }
 
     /// Positions are in view space; the device point depends on how the picture is turned.
@@ -277,7 +393,10 @@ impl Engine {
     }
 
     fn put(&self, t: &mut TouchState, slot: usize, p: [f32; 2]) {
-        let _ = t.set(slot, self.orientation.view_to_device(ViewPoint::new(p[0], p[1])));
+        let _ = t.set(
+            slot,
+            self.orientation.view_to_device(ViewPoint::new(p[0], p[1])),
+        );
     }
 
     /// Lift everything and forget held keys (leaving game mode, focus lost, rotation).
@@ -288,15 +407,27 @@ impl Engine {
         self.keys_down.clear();
         self.joy = JoyPhase::Idle;
         self.cam = CamState::Up;
-        self.buttons.fill(ButtonRt { slot: None, pressed_at: None });
+        self.buttons.fill(ButtonRt {
+            slot: None,
+            pressed_at: None,
+        });
+        self.macros.fill(MacroPhase::Idle);
     }
 
     /// A key or mouse button changed. Returns true if the profile uses it.
     pub fn key(&mut self, name: &str, pressed: bool, now: Instant, t: &mut TouchState) -> bool {
         log::debug!("key {name} {}", if pressed { "down" } else { "up" });
-        let changed = if pressed { self.keys_down.insert(name.to_string()) } else { self.keys_down.remove(name) };
+        let changed = if pressed {
+            self.keys_down.insert(name.to_string())
+        } else {
+            self.keys_down.remove(name)
+        };
         if !changed {
-            return self.profile.controls.iter().any(|c| c.keys().contains(&name));
+            return self
+                .profile
+                .controls
+                .iter()
+                .any(|c| c.keys().contains(&name));
         }
         let mut used = false;
         for i in 0..self.profile.controls.len() {
@@ -328,6 +459,14 @@ impl Engine {
                         }
                     }
                 }
+                Control::Macro { steps, .. } => {
+                    if pressed && matches!(self.macros[i], MacroPhase::Idle) {
+                        self.macros[i] = MacroPhase::Waiting {
+                            step: 0,
+                            due: now + Duration::from_millis(steps[0].delay_ms as u64),
+                        };
+                    }
+                }
                 Control::Camera { .. } => {}
             }
         }
@@ -338,7 +477,10 @@ impl Engine {
         match t.free_slot(POOL_FROM) {
             Ok(slot) => {
                 self.put(t, slot, pos);
-                self.buttons[i] = ButtonRt { slot: Some(slot), pressed_at: Some(now) };
+                self.buttons[i] = ButtonRt {
+                    slot: Some(slot),
+                    pressed_at: Some(now),
+                };
             }
             Err(_) => log::warn!("all touch slots busy; dropped a button press"),
         }
@@ -352,22 +494,49 @@ impl Engine {
     }
 
     fn joystick(&self) -> Option<(&Control, [f32; 2])> {
-        let c = self.profile.controls.iter().find(|c| matches!(c, Control::Joystick { .. }))?;
-        let Control::Joystick { up, left, down, right, .. } = c else { return None };
+        let c = self
+            .profile
+            .controls
+            .iter()
+            .find(|c| matches!(c, Control::Joystick { .. }))?;
+        let Control::Joystick {
+            up,
+            left,
+            down,
+            right,
+            ..
+        } = c
+        else {
+            return None;
+        };
         let k = |n: &String| if self.keys_down.contains(n) { 1.0 } else { 0.0 };
         Some((c, [k(right) - k(left), k(down) - k(up)]))
     }
 
     fn joystick_target(&self) -> Option<[f32; 2]> {
         let (c, dir) = self.joystick()?;
-        let Control::Joystick { center, radius, walk_key, walk_scale, .. } = c else { return None };
+        let Control::Joystick {
+            center,
+            radius,
+            walk_key,
+            walk_scale,
+            ..
+        } = c
+        else {
+            return None;
+        };
         let len = (dir[0] * dir[0] + dir[1] * dir[1]).sqrt();
         if len == 0.0 {
             return None;
         }
-        let walking = walk_key.as_ref().is_some_and(|w| self.keys_down.contains(w));
+        let walking = walk_key
+            .as_ref()
+            .is_some_and(|w| self.keys_down.contains(w));
         let r = radius * if walking { *walk_scale } else { 1.0 };
-        Some([center[0] + dir[0] / len * r, center[1] + dir[1] / len * r * self.aspect])
+        Some([
+            center[0] + dir[0] / len * r,
+            center[1] + dir[1] / len * r * self.aspect,
+        ])
     }
 
     fn joystick_center(&self) -> [f32; 2] {
@@ -421,19 +590,33 @@ impl Engine {
 
     fn camera(&self) -> Option<([f32; 2], [f32; 4], [f32; 2])> {
         self.profile.controls.iter().find_map(|c| match c {
-            Control::Camera { anchor, region, sensitivity } => Some((*anchor, *region, *sensitivity)),
+            Control::Camera {
+                anchor,
+                region,
+                sensitivity,
+            } => Some((*anchor, *region, *sensitivity)),
             _ => None,
         })
     }
 
-    fn apply_camera_move(&mut self, from: [f32; 2], delta: [f32; 2], region: [f32; 4], now: Instant, t: &mut TouchState) {
+    fn apply_camera_move(
+        &mut self,
+        from: [f32; 2],
+        delta: [f32; 2],
+        region: [f32; 4],
+        now: Instant,
+        t: &mut TouchState,
+    ) {
         let [u0, v0, u1, v1] = region;
         let n = [from[0] + delta[0], from[1] + delta[1]];
         if (u0..=u1).contains(&n[0]) && (v0..=v1).contains(&n[1]) {
             if n != from {
                 self.put(t, CAMERA_SLOT, n);
             }
-            self.cam = CamState::Down { pos: n, last_move: now };
+            self.cam = CamState::Down {
+                pos: n,
+                last_move: now,
+            };
         } else {
             // Move to the clamped edge first so none of the swipe before the wall is lost,
             // then lift cleanly once that edge move has been sent.
@@ -444,17 +627,25 @@ impl Engine {
             ];
             if (clamped[0] - from[0]).abs() > 1e-4 || (clamped[1] - from[1]).abs() > 1e-4 {
                 self.put(t, CAMERA_SLOT, clamped);
-                self.cam = CamState::FinishingEdge { at: now, pending: overflow };
+                self.cam = CamState::FinishingEdge {
+                    at: now,
+                    pending: overflow,
+                };
             } else {
                 let _ = t.release(CAMERA_SLOT);
-                self.cam = CamState::Recentering { at: now, pending: overflow };
+                self.cam = CamState::Recentering {
+                    at: now,
+                    pending: overflow,
+                };
             }
         }
     }
 
     /// Raw mouse motion (counts) while the mouse is captured.
     pub fn mouse_delta(&mut self, dx: f64, dy: f64, now: Instant, t: &mut TouchState) {
-        let Some((anchor, region, sens)) = self.camera() else { return };
+        let Some((anchor, region, sens)) = self.camera() else {
+            return;
+        };
         let sign = |inv: bool| if inv { -1.0 } else { 1.0 };
         let d = [
             (dx as f32 * sens[0] * self.cam_scale[0] * sign(self.cam_invert[0]))
@@ -467,7 +658,10 @@ impl Engine {
                 if t.is_free(CAMERA_SLOT) {
                     // Touch and hold at the anchor; `tick` starts following after CAM_SETTLE.
                     self.put(t, CAMERA_SLOT, anchor);
-                    self.cam = CamState::Landing { at: now, pending: d };
+                    self.cam = CamState::Landing {
+                        at: now,
+                        pending: d,
+                    };
                 }
             }
             CamState::FinishingEdge { at, pending } => {
@@ -477,9 +671,15 @@ impl Engine {
                 ];
                 if !t.is_dirty() && now.saturating_duration_since(at) >= CAM_EDGE_HOLD {
                     let _ = t.release(CAMERA_SLOT);
-                    self.cam = CamState::Recentering { at: now, pending: next_pending };
+                    self.cam = CamState::Recentering {
+                        at: now,
+                        pending: next_pending,
+                    };
                 } else {
-                    self.cam = CamState::FinishingEdge { at, pending: next_pending };
+                    self.cam = CamState::FinishingEdge {
+                        at,
+                        pending: next_pending,
+                    };
                 }
             }
             CamState::Recentering { at, pending } => {
@@ -489,9 +689,15 @@ impl Engine {
                 ];
                 if t.is_free(CAMERA_SLOT) && now.saturating_duration_since(at) >= CAM_RECENTER_GAP {
                     self.put(t, CAMERA_SLOT, anchor);
-                    self.cam = CamState::Landing { at: now, pending: next_pending };
+                    self.cam = CamState::Landing {
+                        at: now,
+                        pending: next_pending,
+                    };
                 } else {
-                    self.cam = CamState::Recentering { at, pending: next_pending };
+                    self.cam = CamState::Recentering {
+                        at,
+                        pending: next_pending,
+                    };
                 }
             }
             CamState::Landing { at, pending } => {
@@ -502,7 +708,10 @@ impl Engine {
                 if now.saturating_duration_since(at) >= CAM_SETTLE {
                     self.apply_camera_move(anchor, next_pending, region, now, t);
                 } else {
-                    self.cam = CamState::Landing { at, pending: next_pending };
+                    self.cam = CamState::Landing {
+                        at,
+                        pending: next_pending,
+                    };
                 }
             }
             CamState::Down { pos, .. } => self.apply_camera_move(pos, d, region, now, t),
@@ -539,7 +748,10 @@ impl Engine {
                 || (pos[1] - anchor[1]).abs() > CAM_IDLE_DEADZONE)
         {
             let _ = t.release(CAMERA_SLOT);
-            self.cam = CamState::Recentering { at: now, pending: [0.0, 0.0] };
+            self.cam = CamState::Recentering {
+                at: now,
+                pending: [0.0, 0.0],
+            };
         }
         match self.joy {
             JoyPhase::Waiting => self.update_joystick(now, t),
@@ -560,10 +772,47 @@ impl Engine {
             _ => {}
         }
         for i in 0..self.buttons.len() {
-            if let (Control::Tap { .. }, Some(at)) = (&self.profile.controls[i], self.buttons[i].pressed_at)
+            if let (Control::Tap { .. }, Some(at)) =
+                (&self.profile.controls[i], self.buttons[i].pressed_at)
                 && now.duration_since(at) >= TAP_DURATION
             {
                 self.lift_button(i, t);
+            }
+        }
+        for i in 0..self.macros.len() {
+            let Control::Macro { steps, .. } = &self.profile.controls[i] else {
+                continue;
+            };
+            match self.macros[i] {
+                MacroPhase::Waiting { step, due } if now >= due => {
+                    if let Ok(slot) = t.free_slot(POOL_FROM) {
+                        self.put(t, slot, steps[step].pos);
+                        self.buttons[i].slot = Some(slot);
+                        self.macros[i] = MacroPhase::Down { step, at: now };
+                    }
+                }
+                MacroPhase::Down { step, at }
+                    if now.saturating_duration_since(at) >= TAP_DURATION =>
+                {
+                    let slot = self.buttons[i].slot.expect("active macro has a touch slot");
+                    self.lift_button(i, t);
+                    self.macros[i] = MacroPhase::Releasing {
+                        step,
+                        at: now,
+                        slot,
+                    };
+                }
+                MacroPhase::Releasing { step, at, slot } if now > at && t.is_free(slot) => {
+                    if step + 1 == steps.len() {
+                        self.macros[i] = MacroPhase::Idle;
+                    } else {
+                        self.macros[i] = MacroPhase::Waiting {
+                            step: step + 1,
+                            due: at + Duration::from_millis(steps[step + 1].delay_ms as u64),
+                        };
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -576,20 +825,39 @@ impl Engine {
             .iter()
             .enumerate()
             .map(|(i, c)| match c {
-                Control::Joystick { up, left, down, right, center, radius, .. } => Marker {
+                Control::Joystick {
+                    up,
+                    left,
+                    down,
+                    right,
+                    center,
+                    radius,
+                    ..
+                } => Marker {
                     pos: *center,
                     radius: *radius,
                     label: format!("{up}{left}{down}{right}"),
                     active: joy_active,
                 },
-                Control::Camera { anchor, .. } => {
-                    Marker { pos: *anchor, radius: 0.0, label: "+".into(), active: self.cam != CamState::Up }
-                }
-                Control::Hold { key, pos } | Control::Tap { key, pos } | Control::Toggle { key, pos } => Marker {
+                Control::Camera { anchor, .. } => Marker {
+                    pos: *anchor,
+                    radius: 0.0,
+                    label: "+".into(),
+                    active: self.cam != CamState::Up,
+                },
+                Control::Hold { key, pos }
+                | Control::Tap { key, pos }
+                | Control::Toggle { key, pos } => Marker {
                     pos: *pos,
                     radius: 0.0,
                     label: short_label(key),
                     active: self.buttons[i].slot.is_some(),
+                },
+                Control::Macro { key, steps } => Marker {
+                    pos: steps[0].pos,
+                    radius: 0.0,
+                    label: short_label(key),
+                    active: !matches!(self.macros[i], MacroPhase::Idle),
                 },
             })
             .collect()
@@ -618,6 +886,76 @@ mod tests {
     use super::*;
     use mv_touch::Contact;
 
+    #[test]
+    fn fast_tick_is_needed_only_during_gesture_transitions() {
+        let mut engine = Engine::new(
+            Profile::from_json(include_str!("../../../profiles/freefire.json")).unwrap(),
+        );
+        let mut touches = TouchState::new();
+        let start = Instant::now();
+        assert!(!engine.needs_fast_tick());
+        engine.key("W", true, start, &mut touches);
+        assert!(engine.needs_fast_tick());
+        touches.frame();
+        engine.tick(start + JOY_SETTLE + JOY_DRAG, &mut touches);
+        assert!(!engine.needs_fast_tick());
+    }
+
+    #[test]
+    fn macro_taps_in_order_and_releases_between_steps() {
+        let profile = Profile {
+            name: "Macro test".into(),
+            game: None,
+            toggle_key: "Backquote".into(),
+            controls: vec![Control::Macro {
+                key: "F".into(),
+                steps: vec![
+                    MacroStep {
+                        pos: [0.2, 0.3],
+                        delay_ms: 0,
+                    },
+                    MacroStep {
+                        pos: [0.8, 0.7],
+                        delay_ms: 20,
+                    },
+                ],
+            }],
+        };
+        profile.validate().unwrap();
+        let decoded = Profile::from_json(&serde_json::to_string(&profile).unwrap()).unwrap();
+        assert_eq!(decoded, profile);
+        let mut engine = Engine::new(profile);
+        let mut touches = TouchState::new();
+        let start = Instant::now();
+        engine.key("F", true, start, &mut touches);
+        engine.tick(start, &mut touches);
+        assert_eq!(touches.frame().iter().filter(|c| c.touching).count(), 1);
+        engine.key("F", false, start, &mut touches);
+        engine.tick(start + TAP_DURATION, &mut touches);
+        assert!(touches.frame().iter().all(|c| !c.touching));
+        engine.tick(
+            start + TAP_DURATION + Duration::from_millis(19),
+            &mut touches,
+        );
+        assert!(!touches.is_dirty());
+        engine.tick(
+            start + TAP_DURATION + Duration::from_millis(20),
+            &mut touches,
+        );
+        let second = touches.frame();
+        assert_eq!(second.len(), 1);
+        assert!(second[0].touching);
+        assert_eq!(
+            second[0].pos,
+            engine.orientation.view_to_device(ViewPoint::new(0.8, 0.7))
+        );
+        engine.tick(
+            start + TAP_DURATION * 2 + Duration::from_millis(20),
+            &mut touches,
+        );
+        assert!(touches.frame().iter().all(|c| !c.touching));
+    }
+
     fn profile() -> Profile {
         Profile::from_json(
             r#"{
@@ -642,7 +980,8 @@ mod tests {
     }
 
     fn view(c: &Contact) -> (f32, f32) {
-        let (x, y) = Orientation::Portrait.native_to_view(c.pos.x as f32 / 65535.0, c.pos.y as f32 / 65535.0);
+        let (x, y) = Orientation::Portrait
+            .native_to_view(c.pos.x as f32 / 65535.0, c.pos.y as f32 / 65535.0);
         ((x * 100.0).round() / 100.0, (y * 100.0).round() / 100.0)
     }
 
@@ -652,7 +991,10 @@ mod tests {
         let now = Instant::now();
         assert!(e.key("W", true, now, &mut t));
         let f = t.frame();
-        assert_eq!((f[0].identity, f[0].touching, view(&f[0])), (0, true, (0.2, 0.7)));
+        assert_eq!(
+            (f[0].identity, f[0].touching, view(&f[0])),
+            (0, true, (0.2, 0.7))
+        );
         e.tick(now + JOY_SETTLE / 2, &mut t);
         assert!(!t.is_dirty(), "still holding at the centre");
         e.tick(now + JOY_SETTLE + JOY_DRAG / 2, &mut t);
@@ -661,7 +1003,10 @@ mod tests {
         assert_eq!(view(&t.frame()[0]), (0.2, 0.6));
         e.key("D", true, now, &mut t);
         let (u, v) = view(&t.frame()[0]);
-        assert!((u - 0.27).abs() < 0.011 && (v - 0.63).abs() < 0.011, "diag {u},{v}");
+        assert!(
+            (u - 0.27).abs() < 0.011 && (v - 0.63).abs() < 0.011,
+            "diag {u},{v}"
+        );
         e.key("AltLeft", true, now, &mut t);
         let (u, _) = view(&t.frame()[0]);
         assert!((u - 0.235).abs() < 0.011, "walk {u}");
@@ -680,7 +1025,11 @@ mod tests {
         e.key("W", true, now, &mut t);
         t.frame();
         e.tick(now + JOY_SETTLE + JOY_DRAG, &mut t);
-        assert_eq!(view(&t.frame()[0]), (0.2, 0.5), "0.1 widths up = 0.2 heights on a 2:1 picture");
+        assert_eq!(
+            view(&t.frame()[0]),
+            (0.2, 0.5),
+            "0.1 widths up = 0.2 heights on a 2:1 picture"
+        );
     }
 
     #[test]
@@ -709,11 +1058,19 @@ mod tests {
         assert!(!t.is_dirty(), "holds still while settling");
         e.tick(t0 + CAM_SETTLE, &mut t);
         let f = t.frame();
-        assert_eq!((f[0].identity, view(&f[0])), (1, (0.7, 0.45)), "settled motion applied");
+        assert_eq!(
+            (f[0].identity, view(&f[0])),
+            (1, (0.7, 0.45)),
+            "settled motion applied"
+        );
         let t_edge = t0 + CAM_SETTLE;
         e.mouse_delta(30.0, 0.0, t_edge, &mut t); // past u1 = 0.9
         let f = t.frame();
-        assert_eq!((f[0].touching, view(&f[0])), (true, (0.9, 0.45)), "moves to clamped edge first");
+        assert_eq!(
+            (f[0].touching, view(&f[0])),
+            (true, (0.9, 0.45)),
+            "moves to clamped edge first"
+        );
         e.tick(t_edge + CAM_EDGE_HOLD, &mut t);
         assert!(!t.frame()[0].touching, "lifts after edge hold");
         let t_lift = t_edge + CAM_EDGE_HOLD;
@@ -756,9 +1113,17 @@ mod tests {
         assert!(!t.is_down(CAMERA_SLOT), "waits out gap before re-landing");
         let t1 = t_lift + CAM_RECENTER_GAP;
         e.tick(t1, &mut t);
-        assert_eq!(view(&t.frame()[0]), (0.6, 0.4), "re-lands at anchor after gap");
+        assert_eq!(
+            view(&t.frame()[0]),
+            (0.6, 0.4),
+            "re-lands at anchor after gap"
+        );
         e.tick(t1 + CAM_SETTLE, &mut t);
-        assert_eq!(view(&t.frame()[0]), (0.65, 0.4), "applies overflow motion after settle");
+        assert_eq!(
+            view(&t.frame()[0]),
+            (0.65, 0.4),
+            "applies overflow motion after settle"
+        );
     }
 
     #[test]
@@ -812,7 +1177,10 @@ mod tests {
         assert_eq!(t.frame().len(), 2, "tap still down at 30 ms");
         e.tick(t0 + TAP_DURATION, &mut t);
         let f = t.frame();
-        assert!(f.iter().any(|c| c.identity == 3 && !c.touching), "tap lifted");
+        assert!(
+            f.iter().any(|c| c.identity == 3 && !c.touching),
+            "tap lifted"
+        );
         e.key("Space", false, t0, &mut t);
         e.key("MouseLeft", false, t0, &mut t);
         t.frame();
@@ -829,7 +1197,10 @@ mod tests {
     fn pool_never_takes_joystick_or_camera_slots() {
         let mut p = profile();
         for k in ["1", "2", "3", "4"] {
-            p.controls.push(Control::Hold { key: k.into(), pos: [0.5, 0.5] });
+            p.controls.push(Control::Hold {
+                key: k.into(),
+                pos: [0.5, 0.5],
+            });
         }
         let mut e = Engine::new(p);
         let mut t = TouchState::new();
@@ -846,15 +1217,22 @@ mod tests {
     #[test]
     fn validation_rejects_bad_profiles() {
         let mut p = profile();
-        p.controls.push(Control::Tap { key: "MouseLeft".into(), pos: [0.1, 0.1] });
+        p.controls.push(Control::Tap {
+            key: "MouseLeft".into(),
+            pos: [0.1, 0.1],
+        });
         assert!(p.validate().unwrap_err().contains("bound twice"));
         let mut p = profile();
-        p.controls.push(Control::Tap { key: "F".into(), pos: [1.5, 0.1] });
+        p.controls.push(Control::Tap {
+            key: "F".into(),
+            pos: [1.5, 0.1],
+        });
         assert!(p.validate().is_err());
     }
 
     #[test]
     fn bundled_profiles_are_valid() {
-        Profile::from_json(include_str!("../../../profiles/freefire.json")).unwrap_or_else(|e| panic!("freefire: {e}"));
+        Profile::from_json(include_str!("../../../profiles/freefire.json"))
+            .unwrap_or_else(|e| panic!("freefire: {e}"));
     }
 }

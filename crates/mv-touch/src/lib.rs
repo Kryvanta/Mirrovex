@@ -24,7 +24,10 @@ pub struct ViewPoint {
 
 impl ViewPoint {
     pub fn new(u: f32, v: f32) -> Self {
-        Self { u: u.clamp(0.0, 1.0), v: v.clamp(0.0, 1.0) }
+        Self {
+            u: u.clamp(0.0, 1.0),
+            v: v.clamp(0.0, 1.0),
+        }
     }
 }
 
@@ -99,7 +102,10 @@ impl Orientation {
 
     pub fn view_to_device(self, p: ViewPoint) -> DevicePoint {
         let (x, y) = self.view_to_native(p);
-        DevicePoint { x: (x * HID_MAX).round() as u16, y: (y * HID_MAX).round() as u16 }
+        DevicePoint {
+            x: (x * HID_MAX).round() as u16,
+            y: (y * HID_MAX).round() as u16,
+        }
     }
 
     /// Inverse of [`view_to_native`](Self::view_to_native): native buffer (x, y) to view (u, v).
@@ -140,7 +146,11 @@ pub struct TouchState {
 
 impl Default for TouchState {
     fn default() -> Self {
-        Self { slots: [SlotState::Free; MAX_CONTACTS], dirty: false, urgent: false }
+        Self {
+            slots: [SlotState::Free; MAX_CONTACTS],
+            dirty: false,
+            urgent: false,
+        }
     }
 }
 
@@ -206,7 +216,10 @@ impl TouchState {
     }
 
     pub fn active_count(&self) -> usize {
-        self.slots.iter().filter(|s| matches!(s, SlotState::Down(_))).count()
+        self.slots
+            .iter()
+            .filter(|s| matches!(s, SlotState::Down(_)))
+            .count()
     }
 
     /// True if anything changed since the last [`frame`](Self::frame).
@@ -225,9 +238,17 @@ impl TouchState {
         let mut out = Vec::with_capacity(MAX_CONTACTS);
         for (i, s) in self.slots.iter_mut().enumerate() {
             match *s {
-                SlotState::Down(pos) => out.push(Contact { identity: i as u8, touching: true, pos }),
+                SlotState::Down(pos) => out.push(Contact {
+                    identity: i as u8,
+                    touching: true,
+                    pos,
+                }),
                 SlotState::Releasing(pos) => {
-                    out.push(Contact { identity: i as u8, touching: false, pos });
+                    out.push(Contact {
+                        identity: i as u8,
+                        touching: false,
+                        pos,
+                    });
                     *s = SlotState::Free;
                 }
                 SlotState::Free => {}
@@ -251,12 +272,23 @@ mod tests {
     fn ccw90_matches_device_calibration() {
         // R0: Free Fire joystick at view (0.196, 0.745) was hit with x = 1 - v, y = u.
         let d = Orientation::Ccw90.view_to_device(ViewPoint::new(0.196, 0.745));
-        assert_eq!(d, dp(((1.0 - 0.745) * 65535.0_f32).round() as u16, (0.196 * 65535.0_f32).round() as u16));
+        assert_eq!(
+            d,
+            dp(
+                ((1.0 - 0.745) * 65535.0_f32).round() as u16,
+                (0.196 * 65535.0_f32).round() as u16
+            )
+        );
     }
 
     #[test]
     fn orientation_round_trips() {
-        for o in [Orientation::Portrait, Orientation::Ccw90, Orientation::Cw90, Orientation::Rot180] {
+        for o in [
+            Orientation::Portrait,
+            Orientation::Ccw90,
+            Orientation::Cw90,
+            Orientation::Rot180,
+        ] {
             let p = ViewPoint::new(0.2, 0.7);
             let (x, y) = o.view_to_native(p);
             let (u, v) = o.native_to_view(x, y);
@@ -275,12 +307,30 @@ mod tests {
         assert_eq!(t.frame().len(), 2);
         t.release(0).unwrap();
         let f = t.frame();
-        assert_eq!(f, vec![
-            Contact { identity: 0, touching: false, pos: dp(10, 10) },
-            Contact { identity: 1, touching: true, pos: dp(20, 20) },
-        ]);
+        assert_eq!(
+            f,
+            vec![
+                Contact {
+                    identity: 0,
+                    touching: false,
+                    pos: dp(10, 10)
+                },
+                Contact {
+                    identity: 1,
+                    touching: true,
+                    pos: dp(20, 20)
+                },
+            ]
+        );
         // Released finger is gone afterwards.
-        assert_eq!(t.frame(), vec![Contact { identity: 1, touching: true, pos: dp(20, 20) }]);
+        assert_eq!(
+            t.frame(),
+            vec![Contact {
+                identity: 1,
+                touching: true,
+                pos: dp(20, 20)
+            }]
+        );
     }
 
     #[test]

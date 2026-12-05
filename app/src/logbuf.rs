@@ -36,7 +36,10 @@ impl log::Log for Logger {
         if !self.enabled(r.metadata()) {
             return;
         }
-        let secs = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let secs = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
         let (h, m, s) = ((secs / 3600) % 24, (secs / 60) % 60, secs % 60);
         let line = format!("{h:02}:{m:02}:{s:02} {:<5} {}", r.level(), r.args());
         eprintln!("{line}");
@@ -69,7 +72,11 @@ pub fn init() -> LogLines {
         _ => log::LevelFilter::Info,
     };
     let file = File::create(log_path()).ok().map(Mutex::new);
-    let logger = Logger { lines: lines.clone(), file, max };
+    let logger = Logger {
+        lines: lines.clone(),
+        file,
+        max,
+    };
     if log::set_boxed_logger(Box::new(logger)).is_ok() {
         log::set_max_level(max);
     }

@@ -18,10 +18,11 @@ use std::{future::Future, pin::Pin, time::Duration};
 use idevice::{
     Idevice, IdeviceError, IdeviceService, ReadWrite, RsdService,
     core_device::{
-        CallInfoBlob, CoreDeviceServiceClient, DisplayServiceClient, HevcDepacketizer, ReportBlock, RtpPacket, build_keyframe_request,
-        build_liveness, build_screen_audio_offer, is_rtcp,
+        CallInfoBlob, CoreDeviceServiceClient, DisplayServiceClient, HevcDepacketizer, ReportBlock,
+        RtpPacket, build_keyframe_request, build_liveness, build_screen_audio_offer,
         build_screen_video_offer, build_start_audio_parameters, build_start_video_parameters,
         hid::{ButtonState, IndigoHidClient, TouchscreenContact, UniversalHidServiceClient},
+        is_rtcp,
     },
     core_device_proxy::CoreDeviceProxy,
     pairing_file::PairingFile,
@@ -44,7 +45,9 @@ const HID_AUTH_SETTLE: Duration = Duration::from_millis(400);
 pub enum DeviceEvent {
     Status(String),
     /// Media stream + HID are live.
-    Ready { udid: String },
+    Ready {
+        udid: String,
+    },
     Error(String),
     /// Stream ended (cable pulled, phone locked/asleep, etc.).
     Disconnected(String),
@@ -79,7 +82,12 @@ impl Button {
 }
 
 fn to_hid(c: &Contact) -> TouchscreenContact {
-    TouchscreenContact { identity: c.identity, touching: c.touching, x: c.pos.x, y: c.pos.y }
+    TouchscreenContact {
+        identity: c.identity,
+        touching: c.touching,
+        x: c.pos.x,
+        y: c.pos.y,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -105,7 +113,10 @@ async fn connect_mux(addr: &UsbmuxdAddr, tag: u32) -> Result<UsbmuxdConnection, 
 }
 
 impl IdeviceProvider for NoDelayUsbmuxdProvider {
-    fn connect(&self, port: u16) -> Pin<Box<dyn Future<Output = Result<Idevice, IdeviceError>> + Send>> {
+    fn connect(
+        &self,
+        port: u16,
+    ) -> Pin<Box<dyn Future<Output = Result<Idevice, IdeviceError>> + Send>> {
         let addr = self.addr.clone();
         let tag = self.tag;
         let device_id = self.device_id;
@@ -120,7 +131,9 @@ impl IdeviceProvider for NoDelayUsbmuxdProvider {
         &self.label
     }
 
-    fn get_pairing_file(&self) -> Pin<Box<dyn Future<Output = Result<PairingFile, IdeviceError>> + Send>> {
+    fn get_pairing_file(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<PairingFile, IdeviceError>> + Send>> {
         let addr = self.addr.clone();
         let tag = self.tag;
         let udid = self.udid.clone();
@@ -132,11 +145,15 @@ impl IdeviceProvider for NoDelayUsbmuxdProvider {
 }
 
 async fn first_usb_provider(label: &str) -> Result<(String, Box<dyn IdeviceProvider>), String> {
-    let addr = UsbmuxdAddr::from_env_var().map_err(|e| format!("bad USBMUXD_SOCKET_ADDRESS: {e:?}"))?;
-    let mut mux = connect_mux(&addr, 1)
+    let addr =
+        UsbmuxdAddr::from_env_var().map_err(|e| format!("bad USBMUXD_SOCKET_ADDRESS: {e:?}"))?;
+    let mut mux = connect_mux(&addr, 1).await.map_err(|e| {
+        format!("cannot reach usbmuxd (Apple Devices/iTunes driver installed?): {e:?}")
+    })?;
+    let devs = mux
+        .get_devices()
         .await
-        .map_err(|e| format!("cannot reach usbmuxd (Apple Devices/iTunes driver installed?): {e:?}"))?;
-    let devs = mux.get_devices().await.map_err(|e| format!("usbmuxd list failed: {e:?}"))?;
+        .map_err(|e| format!("usbmuxd list failed: {e:?}"))?;
     let dev = devs
         .iter()
         .find(|d| d.connection_type == Connection::Usb)
@@ -191,15 +208,21 @@ async fn session(io: &mut DeviceIo, send: &impl Fn(DeviceEvent)) -> Result<Strin
         .create_software_tunnel()
         .map_err(|e| format!("software tunnel failed: {e:?}"))?
         .to_async_handle();
-    let rsd_stream = adapter.connect(rsd_port).await.map_err(|e| format!("RSD connect failed: {e:?}"))?;
-    let mut handshake = RsdHandshake::new(rsd_stream).await.map_err(|e| format!("RSD handshake failed: {e:?}"))?;
+    let rsd_stream = adapter
+        .connect(rsd_port)
+        .await
+        .map_err(|e| format!("RSD connect failed: {e:?}"))?;
+    let mut handshake = RsdHandshake::new(rsd_stream)
+        .await
+        .map_err(|e| format!("RSD handshake failed: {e:?}"))?;
 
     send(DeviceEvent::Status("starting screen stream…".into()));
     let mut display = match DisplayServiceClient::connect_rsd(&mut adapter, &mut handshake).await {
         Ok(d) => d,
         Err(e) => {
             log::warn!("displayservice unavailable ({e:?}); attempting DDI mount...");
-            let rsd_res = ddi::mount_over_rsd(&mut adapter, &mut handshake, &*provider, &io.events).await;
+            let rsd_res =
+                ddi::mount_over_rsd(&mut adapter, &mut handshake, &*provider, &io.events).await;
             match rsd_res {
                 Ok(true) => {
                     log::info!("Personalized Developer Disk Image mounted via RSD");
@@ -207,7 +230,9 @@ async fn session(io: &mut DeviceIo, send: &impl Fn(DeviceEvent)) -> Result<Strin
                     return Ok("Developer Disk Image mounted, reconnecting".into());
                 }
                 Ok(false) => {
-                    return Err(format!("no displayservice (iOS 27+ and Developer Mode on?): {e:?}"));
+                    return Err(format!(
+                        "no displayservice (iOS 27+ and Developer Mode on?): {e:?}"
+                    ));
                 }
                 Err(rsd_err) => {
                     log::warn!("RSD DDI mount failed ({rsd_err}); trying lockdown mounter...");
@@ -218,10 +243,14 @@ async fn session(io: &mut DeviceIo, send: &impl Fn(DeviceEvent)) -> Result<Strin
                             return Ok("Developer Disk Image mounted, reconnecting".into());
                         }
                         Ok(false) => {
-                            return Err(format!("no displayservice (iOS 27+ and Developer Mode on?): {e:?}"));
+                            return Err(format!(
+                                "no displayservice (iOS 27+ and Developer Mode on?): {e:?}"
+                            ));
                         }
                         Err(lock_err) => {
-                            log::error!("DDI mount failed on both paths: rsd=({rsd_err}), lockdown=({lock_err})");
+                            log::error!(
+                                "DDI mount failed on both paths: rsd=({rsd_err}), lockdown=({lock_err})"
+                            );
                             return Err(lock_err);
                         }
                     }
@@ -229,8 +258,14 @@ async fn session(io: &mut DeviceIo, send: &impl Fn(DeviceEvent)) -> Result<Strin
             }
         }
     };
-    let audio_udp = adapter.bind_udp(0).await.map_err(|e| format!("bind audio udp: {e:?}"))?;
-    let video_udp = adapter.bind_udp(0).await.map_err(|e| format!("bind video udp: {e:?}"))?;
+    let audio_udp = adapter
+        .bind_udp(0)
+        .await
+        .map_err(|e| format!("bind audio udp: {e:?}"))?;
+    let video_udp = adapter
+        .bind_udp(0)
+        .await
+        .map_err(|e| format!("bind video udp: {e:?}"))?;
     let receiver_ip = adapter.host_ip().to_string();
     let sender_ip = adapter.peer_ip().to_string();
 
@@ -247,7 +282,8 @@ async fn session(io: &mut DeviceIo, send: &impl Fn(DeviceEvent)) -> Result<Strin
 
     // Audio first establishes the screen-sharing session; video joins it.
     let audio_call = uuid::Uuid::new_v4().to_string().to_uppercase();
-    let audio_offer = build_screen_audio_offer(&audio_call, &call_info).map_err(|e| format!("audio offer: {e:?}"))?;
+    let audio_offer = build_screen_audio_offer(&audio_call, &call_info)
+        .map_err(|e| format!("audio offer: {e:?}"))?;
     let audio_answer = display
         .start_media_stream(build_start_audio_parameters(
             &receiver_ip,
@@ -265,8 +301,8 @@ async fn session(io: &mut DeviceIo, send: &impl Fn(DeviceEvent)) -> Result<Strin
 
     let video_call = uuid::Uuid::new_v4().to_string().to_uppercase();
     let ssrc = uuid::Uuid::new_v4().as_u128() as u32;
-    let video_offer =
-        build_screen_video_offer(&video_call, &call_info, ssrc).map_err(|e| format!("video offer: {e:?}"))?;
+    let video_offer = build_screen_video_offer(&video_call, &call_info, ssrc)
+        .map_err(|e| format!("video offer: {e:?}"))?;
     let video_answer = display
         .start_media_stream(build_start_video_parameters(
             &receiver_ip,
@@ -299,8 +335,12 @@ async fn session(io: &mut DeviceIo, send: &impl Fn(DeviceEvent)) -> Result<Strin
     };
 
     // Orientation is optional: without the deviceinfo service the user can still rotate with R.
-    let _orientation_task = match DeviceInfoClient::connect_rsd(&mut adapter, &mut handshake).await {
-        Ok(info) => Some(AbortOnDrop(tokio::spawn(poll_orientation(info, io.events.clone())))),
+    let _orientation_task = match DeviceInfoClient::connect_rsd(&mut adapter, &mut handshake).await
+    {
+        Ok(info) => Some(AbortOnDrop(tokio::spawn(poll_orientation(
+            info,
+            io.events.clone(),
+        )))),
         Err(e) => {
             log::warn!("no deviceinfo service, orientation will not follow the phone: {e:?}");
             None
@@ -308,11 +348,60 @@ async fn session(io: &mut DeviceIo, send: &impl Fn(DeviceEvent)) -> Result<Strin
     };
 
     send(DeviceEvent::Ready { udid });
-    log::info!("streaming; receiver {receiver_ip}:{}", video_udp.local_port());
+    log::info!(
+        "streaming; receiver {receiver_ip}:{}",
+        video_udp.local_port()
+    );
 
     let mut depack = HevcDepacketizer::new();
     let mut au_framer = AuFramer::default();
-    let mut touch_errors = 0u32;
+    // HID writes can stall on USB. Keep them off the packet receiver so a slow touch report
+    // cannot hold up video depacketization or the RTCP keep-alive.
+    let (hid_tx, mut hid_rx) = mpsc::unbounded_channel::<Vec<Contact>>();
+    let hid_task = tokio::spawn(async move {
+        let mut touch_errors = 0u32;
+        while let Some(mut frame) = hid_rx.recv().await {
+            loop {
+                let (to_send, stashed) = coalesce_pending_touch(frame, &mut hid_rx);
+                let contacts: Vec<TouchscreenContact> = to_send.iter().map(to_hid).collect();
+                log::debug!("hid {:?}", to_send);
+                let t0 = std::time::Instant::now();
+                if let Err(e) = hid.send_multitouch(&contacts, None).await {
+                    touch_errors += 1;
+                    log::warn!("touch send failed ({touch_errors}): {e:?}");
+                    if touch_errors > 20 {
+                        return Err(format!("touch channel broken: {e:?}"));
+                    }
+                } else if t0.elapsed() > Duration::from_millis(15) {
+                    log::warn!("slow hid send: {} ms", t0.elapsed().as_millis());
+                }
+                match stashed {
+                    Some(next) => frame = next,
+                    None => break,
+                }
+            }
+        }
+        Ok::<(), String>(())
+    });
+    let (button_tx, mut button_rx) = mpsc::unbounded_channel::<Button>();
+    let button_task = tokio::spawn(async move {
+        while let Some(button) = button_rx.recv().await {
+            let (page, usage, hold) = button.usage();
+            log::info!("button {button:?}");
+            let Some(indigo) = indigo.as_mut() else {
+                log::warn!("button {button:?}: no hid.indigo service on this device");
+                continue;
+            };
+            let pressed = indigo.send_button(page, usage, ButtonState::Down).await;
+            tokio::time::sleep(hold).await;
+            let released = indigo.send_button(page, usage, ButtonState::Up).await;
+            if let Err(e) = pressed.and(released) {
+                log::warn!("button {button:?} failed: {e:?}");
+            }
+        }
+    });
+    let mut hid_task = AbortOnDrop(hid_task);
+    let mut button_task = AbortOnDrop(button_task);
     let mut video_stats = RtpStats::default();
     let mut audio_stats = RtpStats::default();
     let mut saw_key = false;
@@ -324,43 +413,23 @@ async fn session(io: &mut DeviceIo, send: &impl Fn(DeviceEvent)) -> Result<Strin
     let mut ticks = 0u32;
     let reason = 'session: loop {
         tokio::select! {
-            biased;
             frame = io.touches.recv() => {
-                let Some(mut frame) = frame else { break APP_CLOSED.to_string() };
-                loop {
-                    let (to_send, stashed) = coalesce_pending_touch(frame, &mut io.touches);
-                    let contacts: Vec<TouchscreenContact> = to_send.iter().map(to_hid).collect();
-                    log::debug!("hid {:?}", to_send);
-                    let t0 = std::time::Instant::now();
-                    if let Err(e) = hid.send_multitouch(&contacts, None).await {
-                        touch_errors += 1;
-                        log::warn!("touch send failed ({touch_errors}): {e:?}");
-                        if touch_errors > 20 {
-                            return Err(format!("touch channel broken: {e:?}"));
-                        }
-                    } else if t0.elapsed() > Duration::from_millis(15) {
-                        log::warn!("slow hid send: {} ms", t0.elapsed().as_millis());
-                    }
-                    match stashed {
-                        Some(next) => frame = next,
-                        None => break,
-                    }
-                }
+                let Some(frame) = frame else { break APP_CLOSED.to_string() };
+                if hid_tx.send(frame).is_err() { break "touch worker stopped".to_string(); }
             }
             button = io.buttons.recv() => {
                 let Some(button) = button else { break APP_CLOSED.to_string() };
-                let (page, usage, hold) = button.usage();
-                log::info!("button {button:?}");
-                let Some(indigo) = indigo.as_mut() else {
-                    log::warn!("button {button:?}: no hid.indigo service on this device");
-                    continue;
+                if button_tx.send(button).is_err() { break "button worker stopped".to_string(); }
+            }
+            result = &mut hid_task.0 => {
+                break match result {
+                    Ok(Err(e)) => e,
+                    Ok(Ok(())) => "touch worker stopped".to_string(),
+                    Err(e) => format!("touch worker failed: {e}"),
                 };
-                let pressed = indigo.send_button(page, usage, ButtonState::Down).await;
-                tokio::time::sleep(hold).await;
-                let released = indigo.send_button(page, usage, ButtonState::Up).await;
-                if let Err(e) = pressed.and(released) {
-                    log::warn!("button {button:?} failed: {e:?}");
-                }
+            }
+            result = &mut button_task.0 => {
+                break format!("button worker stopped: {result:?}");
             }
             dg = tokio::time::timeout(Duration::from_secs(8), video_udp.recv()) => {
                 match dg {
@@ -457,6 +526,8 @@ async fn session(io: &mut DeviceIo, send: &impl Fn(DeviceEvent)) -> Result<Strin
         }
     };
 
+    hid_task.0.abort();
+    button_task.0.abort();
     let _ = tokio::time::timeout(Duration::from_secs(2), display.stop_media_stream()).await;
     drop(audio_udp);
     Ok(reason)
@@ -478,8 +549,8 @@ impl RsdService for DeviceInfoClient {
     }
 }
 
-struct AbortOnDrop(tokio::task::JoinHandle<()>);
-impl Drop for AbortOnDrop {
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+impl<T> Drop for AbortOnDrop<T> {
     fn drop(&mut self) {
         self.0.abort();
     }
@@ -487,13 +558,19 @@ impl Drop for AbortOnDrop {
 
 const ORIENTATION_POLL: Duration = Duration::from_millis(700);
 
-async fn poll_orientation(mut info: DeviceInfoClient, events: std::sync::mpsc::Sender<DeviceEvent>) {
+async fn poll_orientation(
+    mut info: DeviceInfoClient,
+    events: std::sync::mpsc::Sender<DeviceEvent>,
+) {
     let mut last: Option<i32> = None;
     let mut failures = 0;
     loop {
         match info
             .0
-            .invoke_with_plist("com.apple.coredevice.feature.getdisplayinfo", plist::Dictionary::new())
+            .invoke_with_plist(
+                "com.apple.coredevice.feature.getdisplayinfo",
+                plist::Dictionary::new(),
+            )
             .await
         {
             Ok(v) => {
@@ -528,7 +605,12 @@ fn main_display_rotation(v: &plist::Value) -> Option<i32> {
     let main = displays
         .iter()
         .filter_map(|d| d.as_dictionary())
-        .find(|d| d.get("displayId").and_then(|i| i.as_signed_integer().or(i.as_unsigned_integer().map(|u| u as i64))) == Some(1))
+        .find(|d| {
+            d.get("displayId").and_then(|i| {
+                i.as_signed_integer()
+                    .or(i.as_unsigned_integer().map(|u| u as i64))
+            }) == Some(1)
+        })
         .or_else(|| displays.first()?.as_dictionary())?;
     match main.get("currentOrientation")?.as_string()? {
         "rot0" => Some(0),
@@ -551,10 +633,16 @@ struct RtcpPeer {
 
 impl RtcpPeer {
     fn from_answer(answer: &plist::Value) -> Option<Self> {
-        let cfg = answer.as_dictionary()?.get("connection")?.as_dictionary()?.get("streamConfig")?.as_dictionary()?;
+        let cfg = answer
+            .as_dictionary()?
+            .get("connection")?
+            .as_dictionary()?
+            .get("streamConfig")?
+            .as_dictionary()?;
         let num = |k: &str| -> Option<u64> {
             let v = cfg.get(k)?;
-            v.as_unsigned_integer().or_else(|| v.as_signed_integer().map(|i| i as u64))
+            v.as_unsigned_integer()
+                .or_else(|| v.as_signed_integer().map(|i| i as u64))
         };
         let peer = Self {
             port: num("SourcePort")? as u16,
@@ -597,7 +685,10 @@ impl RtpStats {
 
     fn block(&self, ssrc: u32) -> ReportBlock {
         let highest = self.cycles | self.last as u32;
-        let expected = self.base.map(|b| highest.wrapping_sub(b as u32) + 1).unwrap_or(0);
+        let expected = self
+            .base
+            .map(|b| highest.wrapping_sub(b as u32) + 1)
+            .unwrap_or(0);
         ReportBlock {
             source_ssrc: ssrc,
             fraction_lost: 0,
@@ -677,7 +768,9 @@ fn same_move_topology(a: &[Contact], b: &[Contact]) -> bool {
     a.len() == b.len()
         && a.iter().all(|c| c.touching)
         && b.iter().all(|c| c.touching)
-        && a.iter().zip(b.iter()).all(|(x, y)| x.identity == y.identity)
+        && a.iter()
+            .zip(b.iter())
+            .all(|(x, y)| x.identity == y.identity)
 }
 
 /// Collapses any back-to-back move-only frames queued in `rx` into `current`.
@@ -709,7 +802,10 @@ mod tests {
         root.insert("displays".into(), plist::Value::Array(vec![d.into()]));
         let deg = main_display_rotation(&root.into());
         assert_eq!(deg, Some(-90));
-        assert_eq!(mv_touch::Orientation::from_degrees(-90), mv_touch::Orientation::Ccw90);
+        assert_eq!(
+            mv_touch::Orientation::from_degrees(-90),
+            mv_touch::Orientation::Ccw90
+        );
     }
 
     #[test]
@@ -767,7 +863,10 @@ mod tests {
         assert!(framer.push(1000, &[0, 0, 0, 1, 2, 1], false).is_empty());
         let out = framer.push(1000, &[3, 4], true);
         assert_eq!(out.len(), 1);
-        assert_eq!(out[0], [0, 0, 0, 1, 2, 1, 3, 4, 0, 0, 0, 1, 0x46, 0x01, 0x50]);
+        assert_eq!(
+            out[0],
+            [0, 0, 0, 1, 2, 1, 3, 4, 0, 0, 0, 1, 0x46, 0x01, 0x50]
+        );
 
         // Depacketizer emits leading AUD on next frame -> stripped because we already appended it.
         let mut frame2_chunk = HEVC_AUD_ANNEXB.to_vec();

@@ -8,11 +8,11 @@
 
 ## Tính năng
 
-- **Phản chiếu**: luồng HEVC tới 60 fps, giải mã phần cứng (VideoToolbox / D3D11VA), chất lượng Thấp / Vừa / Gốc, tự xoay theo iPhone.
+- **Phản chiếu**: luồng HEVC tới 60 fps, giải mã phần cứng (VideoToolbox / D3D11VA), các mức độ nét Nhanh / Thấp / Vừa / Gốc, tự xoay theo iPhone. Mức Nhanh ưu tiên tốc độ; các mức Thấp và Vừa dùng bộ lọc thu nhỏ sắc nét hơn.
 - **Cảm ứng**: click, kéo và vuốt trên hình; tối đa 5 điểm chạm cùng lúc; nút Home thật.
 - **Chế độ game**: khoá chuột trong cửa sổ. Chuột xoay camera, WASD điều khiển joystick, phím và nút chuột bấm các nút trên màn hình.
 - **Trình sửa phím**: bấm chỗ trống để thêm nút rồi nhấn phím, kéo để di chuyển, đặt vùng joystick và camera. Profile là file JSON.
-- **Chỉ ánh xạ 1:1**: một lần nhấn phím là một lần chạm. Không có macro, auto-fire hay chống giật.
+- **Macro**: trong **Sửa phím**, chọn **+ Macro**, gán phím rồi thêm tối đa 32 bước chạm. Mỗi bước có tọa độ X/Y và thời gian chờ sau khi nhả bước trước (ms). Macro chạy một lần cho mỗi lần nhấn phím.
 
 ## Yêu cầu
 
@@ -43,7 +43,11 @@ Build chéo cho Windows cần `rustup target add x86_64-pc-windows-gnu` và `bre
 
 ## Điều khiển
 
+Bản cài mới mở giao diện tiếng Anh. Chọn **Settings > Language / Ngôn ngữ** để đổi giữa tiếng Anh và tiếng Việt. Cấu hình đã lưu trước đây tiếp tục dùng tiếng Việt cho đến khi bạn đổi.
+
 Với Android, chọn **Android** trong Cài đặt rồi mở lại Mirrovex. ADB `screenrecord` cung cấp video H.264; ADB `input` gửi thao tác chạm hoặc vuốt khi thả chuột. Cách này có độ trễ cao hơn, chưa hỗ trợ chạm đồng thời hoặc chế độ game. Sau khi xoay điện thoại có thể cần mở lại Mirrovex.
+
+Nếu chưa có hình, mở khóa điện thoại và kiểm tra cáp USB. Trên iPhone, bấm **Tin cậy** và xác nhận Developer Mode; trên Windows, kiểm tra driver USB của Apple. Trên Android, cho phép Gỡ lỗi USB và kiểm tra `adb devices` có đúng một thiết bị USB đã cấp quyền. Nếu Mirrovex báo thiếu bộ giải mã, cài `ffmpeg` khi chạy từ mã nguồn hoặc dùng bản đóng gói đã kèm theo.
 
 | Phím | Tác dụng |
 | --- | --- |

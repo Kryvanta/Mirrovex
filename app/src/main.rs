@@ -7,8 +7,8 @@
 // Release builds on Windows are GUI apps: no console window.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-mod app;
 mod android;
+mod app;
 mod decoder;
 mod editor;
 mod logbuf;
@@ -20,9 +20,15 @@ use eframe::egui;
 /// A system font with Vietnamese glyphs, put in front of egui's default font.
 fn system_font() -> Option<Vec<u8>> {
     let candidates: &[&str] = if cfg!(windows) {
-        &["C:\\Windows\\Fonts\\segoeui.ttf", "C:\\Windows\\Fonts\\arial.ttf"]
+        &[
+            "C:\\Windows\\Fonts\\segoeui.ttf",
+            "C:\\Windows\\Fonts\\arial.ttf",
+        ]
     } else if cfg!(target_os = "macos") {
-        &["/System/Library/Fonts/Supplemental/Arial.ttf", "/Library/Fonts/Arial Unicode.ttf"]
+        &[
+            "/System/Library/Fonts/Supplemental/Arial.ttf",
+            "/Library/Fonts/Arial Unicode.ttf",
+        ]
     } else {
         &["/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"]
     };
@@ -65,11 +71,22 @@ fn pure_dark() -> egui::Visuals {
     w.noninteractive.bg_fill = CARD;
     w.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, HAIRLINE);
     w.noninteractive.fg_stroke.color = DIM;
-    for (state, fill) in [(&mut w.inactive, RAISED), (&mut w.hovered, CONTROL), (&mut w.active, ACCENT), (&mut w.open, CONTROL)] {
+    for (state, fill) in [
+        (&mut w.inactive, RAISED),
+        (&mut w.hovered, CONTROL),
+        (&mut w.active, ACCENT),
+        (&mut w.open, CONTROL),
+    ] {
         state.bg_fill = fill;
         state.weak_bg_fill = fill;
     }
-    for state in [&mut w.noninteractive, &mut w.inactive, &mut w.hovered, &mut w.active, &mut w.open] {
+    for state in [
+        &mut w.noninteractive,
+        &mut w.inactive,
+        &mut w.hovered,
+        &mut w.active,
+        &mut w.open,
+    ] {
         state.corner_radius = egui::CornerRadius::same(R_SMALL);
     }
     v
@@ -78,9 +95,15 @@ fn pure_dark() -> egui::Visuals {
 fn setup_style(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
     if let Some(bytes) = system_font() {
-        fonts.font_data.insert("system".into(), Arc::new(egui::FontData::from_owned(bytes)));
+        fonts
+            .font_data
+            .insert("system".into(), Arc::new(egui::FontData::from_owned(bytes)));
         for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-            fonts.families.entry(family).or_default().insert(0, "system".into());
+            fonts
+                .families
+                .entry(family)
+                .or_default()
+                .insert(0, "system".into());
         }
     }
     ctx.set_fonts(fonts);
@@ -101,7 +124,8 @@ fn main() -> eframe::Result<()> {
             .with_inner_size([1100.0, 560.0])
             .with_min_inner_size([520.0, 320.0])
             .with_icon(
-                eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).expect("bundled icon is a valid PNG"),
+                eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png"))
+                    .expect("bundled icon is a valid PNG"),
             ),
         vsync: false,
         ..Default::default()

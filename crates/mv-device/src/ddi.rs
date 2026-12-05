@@ -27,8 +27,7 @@ use idevice::{
 
 use crate::DeviceEvent;
 
-const DDI_BASE_URL: &str =
-    "https://raw.githubusercontent.com/doronz88/DeveloperDiskImage/main/PersonalizedImages/Xcode_iOS_DDI_Personalized";
+const DDI_BASE_URL: &str = "https://raw.githubusercontent.com/doronz88/DeveloperDiskImage/main/PersonalizedImages/Xcode_iOS_DDI_Personalized";
 const MANIFEST_FILE: &str = "BuildManifest.plist";
 const TRUSTCACHE_FILE: &str = "Image.dmg.trustcache";
 const IMAGE_FILE: &str = "Image.dmg";
@@ -64,9 +63,13 @@ async fn with_timeout<T>(
 /// or `$XDG_CONFIG_HOME/mirrovex/ddi` (Linux).
 pub fn cache_dir() -> PathBuf {
     let base = if cfg!(windows) {
-        std::env::var_os("APPDATA").map(PathBuf::from).map(|p| p.join("Mirrovex"))
+        std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .map(|p| p.join("Mirrovex"))
     } else if cfg!(target_os = "macos") {
-        std::env::var_os("HOME").map(PathBuf::from).map(|p| p.join("Library/Application Support/Mirrovex"))
+        std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .map(|p| p.join("Library/Application Support/Mirrovex"))
     } else {
         std::env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
@@ -120,7 +123,10 @@ async fn download_file(url: &str, dest: &Path) -> Result<Vec<u8>, String> {
     .await?;
 
     if resp.status != 200 {
-        return Err(format!("ddi download failed: HTTP {} for {url}", resp.status));
+        return Err(format!(
+            "ddi download failed: HTTP {} for {url}",
+            resp.status
+        ));
     }
 
     if let Some(expected) = resp
@@ -143,8 +149,12 @@ async fn download_file(url: &str, dest: &Path) -> Result<Vec<u8>, String> {
         .map(|n| format!("{}.tmp", n.to_string_lossy()))
         .unwrap_or_else(|| "download.tmp".into());
     let tmp_path = dest.with_file_name(tmp_name);
-    std::fs::write(&tmp_path, &resp.body)
-        .map_err(|e| format!("ddi download failed: cannot write {}: {e}", tmp_path.display()))?;
+    std::fs::write(&tmp_path, &resp.body).map_err(|e| {
+        format!(
+            "ddi download failed: cannot write {}: {e}",
+            tmp_path.display()
+        )
+    })?;
     if dest.exists() {
         let _ = std::fs::remove_file(dest);
     }
@@ -166,18 +176,34 @@ async fn load_or_download(events: &mpsc::Sender<DeviceEvent>) -> Result<Personal
     std::fs::create_dir_all(&dir)
         .map_err(|e| format!("ddi download failed: cannot create {}: {e}", dir.display()))?;
 
-    let _ = events.send(DeviceEvent::Status("downloading Developer Disk Image...".into()));
-    log::info!("Downloading Personalized Developer Disk Image to {}", dir.display());
+    let _ = events.send(DeviceEvent::Status(
+        "downloading Developer Disk Image...".into(),
+    ));
+    log::info!(
+        "Downloading Personalized Developer Disk Image to {}",
+        dir.display()
+    );
 
-    let manifest = download_file(&format!("{DDI_BASE_URL}/{MANIFEST_FILE}"), &dir.join(MANIFEST_FILE)).await?;
+    let manifest = download_file(
+        &format!("{DDI_BASE_URL}/{MANIFEST_FILE}"),
+        &dir.join(MANIFEST_FILE),
+    )
+    .await?;
     if plist::from_bytes::<plist::Dictionary>(&manifest).is_err() {
         let _ = std::fs::remove_file(dir.join(MANIFEST_FILE));
         return Err("ddi download failed: downloaded BuildManifest.plist is invalid".into());
     }
 
-    let trust_cache =
-        download_file(&format!("{DDI_BASE_URL}/{TRUSTCACHE_FILE}"), &dir.join(TRUSTCACHE_FILE)).await?;
-    let image = download_file(&format!("{DDI_BASE_URL}/{IMAGE_FILE}"), &dir.join(IMAGE_FILE)).await?;
+    let trust_cache = download_file(
+        &format!("{DDI_BASE_URL}/{TRUSTCACHE_FILE}"),
+        &dir.join(TRUSTCACHE_FILE),
+    )
+    .await?;
+    let image = download_file(
+        &format!("{DDI_BASE_URL}/{IMAGE_FILE}"),
+        &dir.join(IMAGE_FILE),
+    )
+    .await?;
 
     Ok(PersonalizedDdi {
         image,
@@ -186,35 +212,41 @@ async fn load_or_download(events: &mpsc::Sender<DeviceEvent>) -> Result<Personal
     })
 }
 
-async fn query_unique_chip_id(provider: &dyn IdeviceProvider) -> Result<(LockdownClient, u64), String> {
-    with_timeout(USB_STEP_TIMEOUT, "ddi mount failed: lockdown query", async {
-        let mut lockdown = LockdownClient::connect(provider)
-            .await
-            .map_err(|e| format!("ddi mount failed: lockdown connect error: {e:?}"))?;
+async fn query_unique_chip_id(
+    provider: &dyn IdeviceProvider,
+) -> Result<(LockdownClient, u64), String> {
+    with_timeout(
+        USB_STEP_TIMEOUT,
+        "ddi mount failed: lockdown query",
+        async {
+            let mut lockdown = LockdownClient::connect(provider)
+                .await
+                .map_err(|e| format!("ddi mount failed: lockdown connect error: {e:?}"))?;
 
-        let val = match lockdown.get_value(Some("UniqueChipID"), None).await {
-            Ok(v) => v,
-            Err(_) => {
-                let pairing = provider
-                    .get_pairing_file()
-                    .await
-                    .map_err(|e| format!("ddi mount failed: pairing file error: {e:?}"))?;
-                lockdown
-                    .start_session(&pairing)
-                    .await
-                    .map_err(|e| format!("ddi mount failed: lockdown session error: {e:?}"))?;
-                lockdown
-                    .get_value(Some("UniqueChipID"), None)
-                    .await
-                    .map_err(|e| format!("ddi mount failed: UniqueChipID unavailable: {e:?}"))?
-            }
-        };
+            let val = match lockdown.get_value(Some("UniqueChipID"), None).await {
+                Ok(v) => v,
+                Err(_) => {
+                    let pairing = provider
+                        .get_pairing_file()
+                        .await
+                        .map_err(|e| format!("ddi mount failed: pairing file error: {e:?}"))?;
+                    lockdown
+                        .start_session(&pairing)
+                        .await
+                        .map_err(|e| format!("ddi mount failed: lockdown session error: {e:?}"))?;
+                    lockdown
+                        .get_value(Some("UniqueChipID"), None)
+                        .await
+                        .map_err(|e| format!("ddi mount failed: UniqueChipID unavailable: {e:?}"))?
+                }
+            };
 
-        let ecid = val
-            .as_unsigned_integer()
-            .ok_or_else(|| "ddi mount failed: invalid UniqueChipID format".to_string())?;
-        Ok((lockdown, ecid))
-    })
+            let ecid = val
+                .as_unsigned_integer()
+                .ok_or_else(|| "ddi mount failed: invalid UniqueChipID format".to_string())?;
+            Ok((lockdown, ecid))
+        },
+    )
     .await
 }
 
@@ -251,11 +283,15 @@ pub async fn mount_over_rsd(
     let (_lockdown, ecid) = query_unique_chip_id(provider).await?;
 
     log::info!("DDI (RSD): connecting RSD image mounter...");
-    let mut mounter = with_timeout(USB_STEP_TIMEOUT, "ddi mount failed: connect RSD mounter", async {
-        ImageMounter::connect_rsd(adapter, handshake)
-            .await
-            .map_err(|e| format!("ddi mount failed: cannot connect RSD image mounter: {e:?}"))
-    })
+    let mut mounter = with_timeout(
+        USB_STEP_TIMEOUT,
+        "ddi mount failed: connect RSD mounter",
+        async {
+            ImageMounter::connect_rsd(adapter, handshake)
+                .await
+                .map_err(|e| format!("ddi mount failed: cannot connect RSD image mounter: {e:?}"))
+        },
+    )
     .await?;
 
     let mounted = with_timeout(USB_STEP_TIMEOUT, "ddi mount failed: RSD lookup", async {
@@ -268,8 +304,13 @@ pub async fn mount_over_rsd(
     }
 
     let ddi = load_or_download(events).await?;
-    let _ = events.send(DeviceEvent::Status("mounting Developer Disk Image...".into()));
-    log::info!("DDI (RSD): signing via Apple TSS and uploading ({} bytes)...", ddi.image.len());
+    let _ = events.send(DeviceEvent::Status(
+        "mounting Developer Disk Image...".into(),
+    ));
+    log::info!(
+        "DDI (RSD): signing via Apple TSS and uploading ({} bytes)...",
+        ddi.image.len()
+    );
     let st = progress_state(events);
 
     with_timeout(MOUNT_TIMEOUT, "ddi mount failed: RSD upload/mount", async {
@@ -300,19 +341,27 @@ pub async fn mount_over_lockdown(
     events: &mpsc::Sender<DeviceEvent>,
 ) -> Result<bool, String> {
     log::info!("DDI (lockdown): connecting image mounter...");
-    let mut mounter = with_timeout(USB_STEP_TIMEOUT, "ddi mount failed: connect lockdown mounter", async {
-        ImageMounter::connect(provider)
-            .await
-            .map_err(|e| format!("ddi mount failed: cannot connect image mounter: {e:?}"))
-    })
+    let mut mounter = with_timeout(
+        USB_STEP_TIMEOUT,
+        "ddi mount failed: connect lockdown mounter",
+        async {
+            ImageMounter::connect(provider)
+                .await
+                .map_err(|e| format!("ddi mount failed: cannot connect image mounter: {e:?}"))
+        },
+    )
     .await?;
 
     // Per mobile_image_mounter docs, keep a queried LockdownClient alive after connecting mounter.
     let (_lockdown, _) = query_unique_chip_id(provider).await?;
 
-    let mounted = with_timeout(USB_STEP_TIMEOUT, "ddi mount failed: lockdown lookup", async {
-        Ok(matches!(mounter.lookup_image("Personalized").await, Ok(sig) if !sig.is_empty()))
-    })
+    let mounted = with_timeout(
+        USB_STEP_TIMEOUT,
+        "ddi mount failed: lockdown lookup",
+        async {
+            Ok(matches!(mounter.lookup_image("Personalized").await, Ok(sig) if !sig.is_empty()))
+        },
+    )
     .await?;
     if mounted {
         log::info!("DDI (lockdown): Personalized image already mounted.");
@@ -322,36 +371,46 @@ pub async fn mount_over_lockdown(
     let ddi = load_or_download(events).await?;
 
     // Reconnect after any slow download while keeping a fresh LockdownClient alive.
-    mounter = with_timeout(USB_STEP_TIMEOUT, "ddi mount failed: reconnect mounter", async {
-        ImageMounter::connect(provider)
-            .await
-            .map_err(|e| format!("ddi mount failed: reconnect image mounter: {e:?}"))
-    })
+    mounter = with_timeout(
+        USB_STEP_TIMEOUT,
+        "ddi mount failed: reconnect mounter",
+        async {
+            ImageMounter::connect(provider)
+                .await
+                .map_err(|e| format!("ddi mount failed: reconnect image mounter: {e:?}"))
+        },
+    )
     .await?;
     let (_lockdown, ecid) = query_unique_chip_id(provider).await?;
 
-    let _ = events.send(DeviceEvent::Status("mounting Developer Disk Image...".into()));
+    let _ = events.send(DeviceEvent::Status(
+        "mounting Developer Disk Image...".into(),
+    ));
     log::info!(
         "DDI (lockdown): signing via Apple TSS and uploading ({} bytes)...",
         ddi.image.len()
     );
     let st = progress_state(events);
 
-    with_timeout(MOUNT_TIMEOUT, "ddi mount failed: lockdown upload/mount", async {
-        mounter
-            .mount_personalized_with_callback(
-                provider,
-                ddi.image,
-                ddi.trust_cache,
-                &ddi.manifest,
-                None,
-                ecid,
-                report_progress,
-                st,
-            )
-            .await
-            .map_err(|e| format!("ddi mount failed: {e:?}"))
-    })
+    with_timeout(
+        MOUNT_TIMEOUT,
+        "ddi mount failed: lockdown upload/mount",
+        async {
+            mounter
+                .mount_personalized_with_callback(
+                    provider,
+                    ddi.image,
+                    ddi.trust_cache,
+                    &ddi.manifest,
+                    None,
+                    ecid,
+                    report_progress,
+                    st,
+                )
+                .await
+                .map_err(|e| format!("ddi mount failed: {e:?}"))
+        },
+    )
     .await?;
 
     Ok(true)
@@ -362,7 +421,8 @@ mod tests {
     use super::*;
 
     fn temp_test_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("mirrovex-ddi-test-{}-{name}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("mirrovex-ddi-test-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir

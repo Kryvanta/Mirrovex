@@ -3,8 +3,9 @@
 
 use std::path::PathBuf;
 
+use crate::app::{Language, tr};
 use eframe::egui::{self, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Stroke, Vec2};
-use mv_keymap::{Control, Profile};
+use mv_keymap::{Control, MacroStep, Profile};
 
 /// Pixels around a button marker that count as hitting it.
 const HIT: f32 = 18.0;
@@ -26,9 +27,12 @@ pub enum Action {
 
 pub struct Editor {
     pub profile: Profile,
+    language: Language,
     selected: Option<usize>,
     /// Waiting for the next key / mouse button for this slot.
     capture: Option<Slot>,
+    /// Next click on the picture sets this macro step's position.
+    place_step: Option<(usize, usize)>,
     dragging: Option<usize>,
     message: Option<(bool, String)>,
     dirty: bool,
@@ -39,6 +43,7 @@ fn pos_of(c: &Control) -> [f32; 2] {
         Control::Joystick { center, .. } => *center,
         Control::Camera { anchor, .. } => *anchor,
         Control::Hold { pos, .. } | Control::Tap { pos, .. } | Control::Toggle { pos, .. } => *pos,
+        Control::Macro { steps, .. } => steps[0].pos,
     }
 }
 
@@ -54,17 +59,21 @@ fn set_pos(c: &mut Control, p: [f32; 2]) {
             region[2] = region[2].max(p[0]);
             region[3] = region[3].max(p[1]);
         }
-        Control::Hold { pos, .. } | Control::Tap { pos, .. } | Control::Toggle { pos, .. } => *pos = p,
+        Control::Hold { pos, .. } | Control::Tap { pos, .. } | Control::Toggle { pos, .. } => {
+            *pos = p
+        }
+        Control::Macro { steps, .. } => steps[0].pos = p,
     }
 }
 
-fn kind_label(c: &Control) -> &'static str {
+fn kind_label(c: &Control, language: Language) -> &'static str {
     match c {
-        Control::Joystick { .. } => "Joystick (di chuyển)",
-        Control::Camera { .. } => "Camera (chuột)",
-        Control::Tap { .. } => "Chạm nhanh",
-        Control::Hold { .. } => "Giữ",
-        Control::Toggle { .. } => "Bật / tắt",
+        Control::Joystick { .. } => tr(language, "Joystick (movement)", "Joystick (di chuyển)"),
+        Control::Camera { .. } => tr(language, "Camera (mouse)", "Camera (chuột)"),
+        Control::Tap { .. } => tr(language, "Tap", "Chạm nhanh"),
+        Control::Hold { .. } => tr(language, "Hold", "Giữ"),
+        Control::Toggle { .. } => tr(language, "Toggle", "Bật / tắt"),
+        Control::Macro { .. } => "Macro",
     }
 }
 
@@ -72,9 +81,13 @@ fn kind_label(c: &Control) -> &'static str {
 /// Mirrovex/profiles`, or `~/.config/mirrovex/profiles`.
 pub fn profiles_dir() -> PathBuf {
     let base = if cfg!(windows) {
-        std::env::var_os("APPDATA").map(PathBuf::from).map(|p| p.join("Mirrovex"))
+        std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .map(|p| p.join("Mirrovex"))
     } else if cfg!(target_os = "macos") {
-        std::env::var_os("HOME").map(PathBuf::from).map(|p| p.join("Library/Application Support/Mirrovex"))
+        std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .map(|p| p.join("Library/Application Support/Mirrovex"))
     } else {
         std::env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
@@ -87,20 +100,42 @@ pub fn profiles_dir() -> PathBuf {
 fn slug(name: &str) -> String {
     let s: String = name
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
         .collect();
-    let s = s.split('-').filter(|p| !p.is_empty()).collect::<Vec<_>>().join("-");
+    let s = s
+        .split('-')
+        .filter(|p| !p.is_empty())
+        .collect::<Vec<_>>()
+        .join("-");
     if s.is_empty() { "profile".into() } else { s }
 }
 
 /// Write the profile as pretty JSON; returns the path.
-pub fn save_profile(p: &Profile) -> Result<PathBuf, String> {
+pub fn save_profile(p: &Profile, language: Language) -> Result<PathBuf, String> {
     p.validate()?;
     let dir = profiles_dir();
-    std::fs::create_dir_all(&dir).map_err(|e| format!("Không tạo được {}: {e}", dir.display()))?;
+    std::fs::create_dir_all(&dir).map_err(|e| {
+        format!(
+            "{} {}: {e}",
+            tr(language, "Could not create", "Không tạo được"),
+            dir.display()
+        )
+    })?;
     let path = dir.join(format!("{}.json", slug(&p.name)));
     let json = serde_json_pretty(p)?;
-    std::fs::write(&path, json).map_err(|e| format!("Không ghi được {}: {e}", path.display()))?;
+    std::fs::write(&path, json).map_err(|e| {
+        format!(
+            "{} {}: {e}",
+            tr(language, "Could not write", "Không ghi được"),
+            path.display()
+        )
+    })?;
     Ok(path)
 }
 
@@ -115,7 +150,11 @@ fn serde_json_pretty(p: &Profile) -> Result<String, String> {
     }
     out += &field("toggle_key", js(&p.toggle_key));
     out += "  \"controls\": [\n";
-    let lines: Vec<String> = p.controls.iter().map(|c| format!("    {}", js(c))).collect();
+    let lines: Vec<String> = p
+        .controls
+        .iter()
+        .map(|c| format!("    {}", js(c)))
+        .collect();
     out += &lines.join(",\n");
     out += "\n  ]\n}\n";
     Profile::from_json(&out)?; // round-trip check
@@ -134,8 +173,21 @@ mod erased {
 }
 
 impl Editor {
-    pub fn new(profile: Profile) -> Self {
-        Self { profile, selected: None, capture: None, dragging: None, message: None, dirty: false }
+    pub fn new(profile: Profile, language: Language) -> Self {
+        Self {
+            profile,
+            language,
+            selected: None,
+            capture: None,
+            place_step: None,
+            dragging: None,
+            message: None,
+            dirty: false,
+        }
+    }
+
+    pub fn set_language(&mut self, language: Language) {
+        self.language = language;
     }
 
     pub fn set_error(&mut self, e: String) {
@@ -165,21 +217,59 @@ impl Editor {
 
     fn get(&self, s: Slot) -> String {
         match (s, s.control().and_then(|i| self.profile.controls.get(i))) {
-            (Slot::Button(_), Some(Control::Tap { key, .. } | Control::Hold { key, .. } | Control::Toggle { key, .. })) => key.clone(),
-            (Slot::Joy(_, d), Some(Control::Joystick { up, left, down, right, .. })) => [up, left, down, right][d].clone(),
-            (Slot::JoyWalk(_), Some(Control::Joystick { walk_key, .. })) => walk_key.clone().unwrap_or_default(),
+            (
+                Slot::Button(_),
+                Some(
+                    Control::Tap { key, .. }
+                    | Control::Hold { key, .. }
+                    | Control::Toggle { key, .. }
+                    | Control::Macro { key, .. },
+                ),
+            ) => key.clone(),
+            (
+                Slot::Joy(_, d),
+                Some(Control::Joystick {
+                    up,
+                    left,
+                    down,
+                    right,
+                    ..
+                }),
+            ) => [up, left, down, right][d].clone(),
+            (Slot::JoyWalk(_), Some(Control::Joystick { walk_key, .. })) => {
+                walk_key.clone().unwrap_or_default()
+            }
             _ => String::new(),
         }
     }
 
     fn set(&mut self, s: Slot, k: String) {
-        let Some(c) = s.control().and_then(|i| self.profile.controls.get_mut(i)) else { return };
+        let Some(c) = s.control().and_then(|i| self.profile.controls.get_mut(i)) else {
+            return;
+        };
         match (s, c) {
-            (Slot::Button(_), Control::Tap { key, .. } | Control::Hold { key, .. } | Control::Toggle { key, .. }) => *key = k,
-            (Slot::Joy(_, d), Control::Joystick { up, left, down, right, .. }) => {
+            (
+                Slot::Button(_),
+                Control::Tap { key, .. }
+                | Control::Hold { key, .. }
+                | Control::Toggle { key, .. }
+                | Control::Macro { key, .. },
+            ) => *key = k,
+            (
+                Slot::Joy(_, d),
+                Control::Joystick {
+                    up,
+                    left,
+                    down,
+                    right,
+                    ..
+                },
+            ) => {
                 *[up, left, down, right].into_iter().nth(d).unwrap() = k;
             }
-            (Slot::JoyWalk(_), Control::Joystick { walk_key, .. }) => *walk_key = (!k.is_empty()).then_some(k),
+            (Slot::JoyWalk(_), Control::Joystick { walk_key, .. }) => {
+                *walk_key = (!k.is_empty()).then_some(k)
+            }
             _ => {}
         }
     }
@@ -188,7 +278,18 @@ impl Editor {
     /// left without a key is removed.
     pub fn assign(&mut self, slot: Slot, name: &str) {
         if name == self.profile.toggle_key {
-            self.message = Some((false, format!("{} dùng để bật/tắt chế độ game, chọn phím khác.", mv_keymap::short_label(name))));
+            self.message = Some((
+                false,
+                format!(
+                    "{} {}",
+                    mv_keymap::short_label(name),
+                    tr(
+                        self.language,
+                        "toggles game mode; choose another key.",
+                        "dùng để bật/tắt chế độ game, chọn phím khác."
+                    )
+                ),
+            ));
             return;
         }
         let old = self.get(slot);
@@ -211,7 +312,7 @@ impl Editor {
         self.profile.controls.retain(|c| {
             let idx = i;
             i += 1;
-            let empty = matches!(c, Control::Tap { key, .. } | Control::Hold { key, .. } | Control::Toggle { key, .. } if key.is_empty());
+            let empty = matches!(c, Control::Tap { key, .. } | Control::Hold { key, .. } | Control::Toggle { key, .. } | Control::Macro { key, .. } if key.is_empty());
             let drop = empty && Some(idx) != keep_idx;
             if drop && keep_idx.is_some_and(|k| idx < k) {
                 removed_before_keep += 1;
@@ -219,7 +320,11 @@ impl Editor {
             !drop
         });
         if let Some(sel) = self.selected {
-            self.selected = if sel >= self.profile.controls.len() { None } else { Some(sel.saturating_sub(removed_before_keep)) };
+            self.selected = if sel >= self.profile.controls.len() {
+                None
+            } else {
+                Some(sel.saturating_sub(removed_before_keep))
+            };
         }
     }
 
@@ -228,9 +333,17 @@ impl Editor {
     /// Called from the raw-input hook while capturing: takes the next key or mouse button.
     /// `on_picture` tells whether a pointer press happened over the picture.
     pub fn capture_event(&mut self, ev: &egui::Event, on_picture: impl Fn(Pos2) -> bool) -> bool {
-        let Some(slot) = self.capture else { return false };
+        let Some(slot) = self.capture else {
+            return false;
+        };
         let name = match ev {
-            egui::Event::Key { key, physical_key, pressed: true, repeat: false, .. } => {
+            egui::Event::Key {
+                key,
+                physical_key,
+                pressed: true,
+                repeat: false,
+                ..
+            } => {
                 if *key == egui::Key::Escape {
                     self.capture = None;
                     self.drop_unassigned(None);
@@ -238,7 +351,12 @@ impl Editor {
                 }
                 Some(crate::app::key_name(physical_key.unwrap_or(*key)))
             }
-            egui::Event::PointerButton { pos, button, pressed: true, .. } if on_picture(*pos) => match button {
+            egui::Event::PointerButton {
+                pos,
+                button,
+                pressed: true,
+                ..
+            } if on_picture(*pos) => match button {
                 egui::PointerButton::Primary => Some("MouseLeft".to_string()),
                 egui::PointerButton::Secondary => Some("MouseRight".to_string()),
                 egui::PointerButton::Middle => Some("MouseMiddle".to_string()),
@@ -250,7 +368,18 @@ impl Editor {
         let Some(name) = name else { return false };
         if name == self.profile.toggle_key {
             // Refused: keep waiting for another key.
-            self.message = Some((false, format!("{} dùng để bật/tắt chế độ game: bấm phím khác.", mv_keymap::short_label(&name))));
+            self.message = Some((
+                false,
+                format!(
+                    "{} {}",
+                    mv_keymap::short_label(&name),
+                    tr(
+                        self.language,
+                        "toggles game mode; press another key.",
+                        "dùng để bật/tắt chế độ game: bấm phím khác."
+                    )
+                ),
+            ));
             return true;
         }
         self.capture = None;
@@ -278,7 +407,10 @@ impl Editor {
         let mut best: Option<(usize, f32)> = None;
         for (i, c) in self.profile.controls.iter().enumerate() {
             let cp = pos_of(c);
-            let at = Pos2::new(rect.min.x + cp[0] * rect.width(), rect.min.y + cp[1] * rect.height());
+            let at = Pos2::new(
+                rect.min.x + cp[0] * rect.width(),
+                rect.min.y + cp[1] * rect.height(),
+            );
             let d = at.distance(p);
             let reach = match c {
                 Control::Joystick { radius, .. } => (radius * rect.width()).max(HIT),
@@ -294,8 +426,17 @@ impl Editor {
     /// Mouse on the picture: drag moves a control, click selects it, click on empty space adds
     /// a new button and waits for its key.
     pub fn picture_input(&mut self, ui: &mut egui::Ui, rect: Rect) {
-        let resp = ui.interact(rect, ui.id().with("editor-picture"), egui::Sense::click_and_drag());
-        let to_view = |p: Pos2| [(p.x - rect.min.x) / rect.width(), (p.y - rect.min.y) / rect.height()];
+        let resp = ui.interact(
+            rect,
+            ui.id().with("editor-picture"),
+            egui::Sense::click_and_drag(),
+        );
+        let to_view = |p: Pos2| {
+            [
+                (p.x - rect.min.x) / rect.width(),
+                (p.y - rect.min.y) / rect.height(),
+            ]
+        };
         if resp.drag_started()
             && let Some(p) = resp.interact_pointer_pos()
         {
@@ -313,13 +454,26 @@ impl Editor {
         if resp.drag_stopped() {
             self.dragging = None;
         }
-        if resp.clicked() && self.capture.is_none()
+        if resp.clicked()
+            && self.capture.is_none()
             && let Some(p) = resp.interact_pointer_pos()
         {
+            if let Some((control, step)) = self.place_step.take() {
+                if let Some(Control::Macro { steps, .. }) = self.profile.controls.get_mut(control)
+                    && let Some(target) = steps.get_mut(step)
+                {
+                    target.pos = to_view(p).map(|v| v.clamp(0.0, 1.0));
+                    self.dirty = true;
+                }
+                return;
+            }
             match self.hit(rect, p) {
                 Some(i) => self.selected = Some(i),
                 None => {
-                    self.profile.controls.push(Control::Tap { key: String::new(), pos: to_view(p) });
+                    self.profile.controls.push(Control::Tap {
+                        key: String::new(),
+                        pos: to_view(p),
+                    });
                     let i = self.profile.controls.len() - 1;
                     self.selected = Some(i);
                     self.capture = Some(Slot::Button(i));
@@ -334,13 +488,31 @@ impl Editor {
     pub fn draw(&self, painter: &egui::Painter, rect: Rect) {
         for (i, c) in self.profile.controls.iter().enumerate() {
             let p = pos_of(c);
-            let at = Pos2::new(rect.min.x + p[0] * rect.width(), rect.min.y + p[1] * rect.height());
+            let at = Pos2::new(
+                rect.min.x + p[0] * rect.width(),
+                rect.min.y + p[1] * rect.height(),
+            );
             let selected = self.selected == Some(i);
-            let fg = if selected { crate::ACCENT_LIGHT } else { Color32::WHITE };
-            let bg = if selected { Color32::from_rgba_unmultiplied(10, 132, 255, 70) } else { Color32::from_black_alpha(160) };
+            let fg = if selected {
+                crate::ACCENT_LIGHT
+            } else {
+                Color32::WHITE
+            };
+            let bg = if selected {
+                Color32::from_rgba_unmultiplied(10, 132, 255, 70)
+            } else {
+                Color32::from_black_alpha(160)
+            };
             let stroke = Stroke::new(if selected { 2.5_f32 } else { 1.5_f32 }, fg);
             match c {
-                Control::Joystick { radius, up, left, down, right, .. } => {
+                Control::Joystick {
+                    radius,
+                    up,
+                    left,
+                    down,
+                    right,
+                    ..
+                } => {
                     let r = radius * rect.width();
                     painter.circle_stroke(at, r, stroke);
                     painter.circle_filled(at, 4.0, fg);
@@ -349,89 +521,168 @@ impl Editor {
                 }
                 Control::Camera { region, .. } => {
                     let reg = Rect::from_min_max(
-                        Pos2::new(rect.min.x + region[0] * rect.width(), rect.min.y + region[1] * rect.height()),
-                        Pos2::new(rect.min.x + region[2] * rect.width(), rect.min.y + region[3] * rect.height()),
+                        Pos2::new(
+                            rect.min.x + region[0] * rect.width(),
+                            rect.min.y + region[1] * rect.height(),
+                        ),
+                        Pos2::new(
+                            rect.min.x + region[2] * rect.width(),
+                            rect.min.y + region[3] * rect.height(),
+                        ),
                     );
                     if selected {
-                        painter.rect_stroke(reg, CornerRadius::same(4), Stroke::new(1.0_f32, fg.gamma_multiply(0.6)), egui::StrokeKind::Inside);
+                        painter.rect_stroke(
+                            reg,
+                            CornerRadius::same(4),
+                            Stroke::new(1.0_f32, fg.gamma_multiply(0.6)),
+                            egui::StrokeKind::Inside,
+                        );
                     }
                     painter.line_segment([at - Vec2::X * 14.0, at + Vec2::X * 14.0], stroke);
                     painter.line_segment([at - Vec2::Y * 14.0, at + Vec2::Y * 14.0], stroke);
                     self.label(painter, Pos2::new(at.x, at.y + 24.0), "Camera", fg, bg);
                 }
-                Control::Tap { key, .. } | Control::Hold { key, .. } | Control::Toggle { key, .. } => {
+                Control::Tap { key, .. }
+                | Control::Hold { key, .. }
+                | Control::Toggle { key, .. }
+                | Control::Macro { key, .. } => {
                     let waiting = self.capture == Some(Slot::Button(i));
-                    let text = if waiting { "…".into() } else if key.is_empty() { "?".into() } else { mv_keymap::short_label(key) };
+                    let text = if waiting {
+                        "…".into()
+                    } else if key.is_empty() {
+                        "?".into()
+                    } else {
+                        mv_keymap::short_label(key)
+                    };
                     let g = painter.layout_no_wrap(text, FontId::monospace(12.0), fg);
                     let r = (g.size().x / 2.0 + 7.0).max(14.0);
                     painter.circle_filled(at, r, bg);
                     painter.circle_stroke(at, r, stroke);
                     if matches!(c, Control::Hold { .. }) {
-                        painter.circle_stroke(at, r + 3.0, Stroke::new(1.0_f32, fg.gamma_multiply(0.7)));
+                        painter.circle_stroke(
+                            at,
+                            r + 3.0,
+                            Stroke::new(1.0_f32, fg.gamma_multiply(0.7)),
+                        );
                     }
                     painter.galley(at - g.size() / 2.0, g, fg);
                 }
             }
         }
-        let hint = if self.capture.is_some() {
-            "Bấm phím hoặc nút chuột (trên hình) để gán · Esc để huỷ"
+        let hint = if self.place_step.is_some() {
+            tr(
+                self.language,
+                "Click the picture to place this macro step",
+                "Click trên hình để đặt vị trí bước macro",
+            )
+        } else if self.capture.is_some() {
+            tr(
+                self.language,
+                "Press a key or mouse button on the picture · Esc to cancel",
+                "Bấm phím hoặc nút chuột (trên hình) để gán · Esc để huỷ",
+            )
         } else {
-            "Click chỗ trống: thêm nút · Kéo: di chuyển · Click nút: chọn để sửa"
+            tr(
+                self.language,
+                "Empty space: add · Drag: move · Button: edit",
+                "Click chỗ trống: thêm nút · Kéo: di chuyển · Click nút: chọn để sửa",
+            )
         };
         let g = painter.layout_no_wrap(hint.into(), FontId::proportional(14.0), Color32::WHITE);
-        let r = Rect::from_center_size(Pos2::new(rect.center().x, rect.top() + 18.0), g.size() + Vec2::new(18.0, 8.0));
-        painter.rect_filled(r, CornerRadius::same(crate::R_SMALL), Color32::from_rgba_unmultiplied(10, 132, 255, 220));
+        let r = Rect::from_center_size(
+            Pos2::new(rect.center().x, rect.top() + 18.0),
+            g.size() + Vec2::new(18.0, 8.0),
+        );
+        painter.rect_filled(
+            r,
+            CornerRadius::same(crate::R_SMALL),
+            Color32::from_rgba_unmultiplied(10, 132, 255, 220),
+        );
         painter.galley(r.center() - g.size() / 2.0, g, Color32::WHITE);
     }
 
     fn label(&self, painter: &egui::Painter, at: Pos2, text: &str, fg: Color32, bg: Color32) {
         let g = painter.layout_no_wrap(text.into(), FontId::monospace(12.0), fg);
-        painter.rect_filled(Rect::from_center_size(at, g.size() + Vec2::new(10.0, 4.0)), CornerRadius::same(6), bg);
+        painter.rect_filled(
+            Rect::from_center_size(at, g.size() + Vec2::new(10.0, 4.0)),
+            CornerRadius::same(6),
+            bg,
+        );
         painter.galley(at - g.size() / 2.0, g, fg);
     }
 
     // ------------------------------------------------------------------ side panel
 
     fn key_button(&mut self, ui: &mut egui::Ui, slot: Slot, label: &str) {
+        let lang = self.language;
         ui.horizontal(|ui| {
             ui.label(label);
             let k = self.get(slot);
             let text = if self.capture == Some(slot) {
-                "Bấm phím…".to_string()
+                tr(lang, "Press a key...", "Bấm phím…").to_string()
             } else if k.is_empty() {
-                "(chưa có)".to_string()
+                tr(lang, "(none)", "(chưa có)").to_string()
             } else {
                 k
             };
-            if ui.add(egui::Button::new(RichText::new(text).monospace()).selected(self.capture == Some(slot))).clicked() {
-                self.capture = if self.capture == Some(slot) { None } else { Some(slot) };
+            if ui
+                .add(
+                    egui::Button::new(RichText::new(text).monospace())
+                        .selected(self.capture == Some(slot)),
+                )
+                .clicked()
+            {
+                self.capture = if self.capture == Some(slot) {
+                    None
+                } else {
+                    Some(slot)
+                };
             }
         });
     }
 
     pub fn panel(&mut self, ui: &mut egui::Ui) -> Action {
+        let lang = self.language;
         let mut action = Action::None;
-        ui.heading("Sửa phím");
+        ui.heading(tr(lang, "Edit keys", "Sửa phím"));
         ui.horizontal(|ui| {
-            ui.label("Tên:");
+            ui.label(tr(lang, "Name:", "Tên:"));
             if ui.text_edit_singleline(&mut self.profile.name).changed() {
                 self.dirty = true;
             }
         });
         ui.horizontal(|ui| {
-            if ui.add_enabled(self.capture.is_none(), egui::Button::new(RichText::new("Lưu").strong())).clicked() {
+            if ui
+                .add_enabled(
+                    self.capture.is_none(),
+                    egui::Button::new(RichText::new(tr(lang, "Save", "Lưu")).strong()),
+                )
+                .clicked()
+            {
                 self.drop_unassigned(None);
-                let joy_missing = self.slots().into_iter().any(|s| matches!(s, Slot::Joy(..)) && self.get(s).is_empty());
-                match if joy_missing { Err("Joystick còn thiếu phím: chọn joystick và gán đủ 4 hướng.".to_string()) } else { self.profile.validate() } {
+                let joy_missing = self
+                    .slots()
+                    .into_iter()
+                    .any(|s| matches!(s, Slot::Joy(..)) && self.get(s).is_empty());
+                match if joy_missing {
+                    Err(tr(
+                        lang,
+                        "Joystick is missing keys: select it and assign all four directions.",
+                        "Joystick còn thiếu phím: chọn joystick và gán đủ 4 hướng.",
+                    )
+                    .to_string())
+                } else {
+                    self.profile.validate()
+                } {
                     Ok(()) => action = Action::Save(self.profile.clone()),
                     Err(e) => self.message = Some((false, e)),
                 }
             }
-            if ui.button("Huỷ").clicked() {
+            if ui.button(tr(lang, "Cancel", "Huỷ")).clicked() {
                 action = Action::Cancel;
             }
             if self.dirty {
-                ui.label(RichText::new("chưa lưu").weak());
+                ui.label(RichText::new(tr(lang, "unsaved", "chưa lưu")).weak());
             }
         });
         if let Some((ok, m)) = &self.message {
@@ -439,8 +690,16 @@ impl Editor {
         }
         ui.separator();
 
-        let has_joy = self.profile.controls.iter().any(|c| matches!(c, Control::Joystick { .. }));
-        let has_cam = self.profile.controls.iter().any(|c| matches!(c, Control::Camera { .. }));
+        let has_joy = self
+            .profile
+            .controls
+            .iter()
+            .any(|c| matches!(c, Control::Joystick { .. }));
+        let has_cam = self
+            .profile
+            .controls
+            .iter()
+            .any(|c| matches!(c, Control::Camera { .. }));
         ui.horizontal_wrapped(|ui| {
             if !has_joy && ui.button("+ Joystick").clicked() {
                 self.profile.controls.push(Control::Joystick {
@@ -468,27 +727,72 @@ impl Editor {
                 self.selected = Some(self.profile.controls.len() - 1);
                 self.dirty = true;
             }
+            if ui.button("+ Macro").clicked() {
+                self.profile.controls.push(Control::Macro {
+                    key: String::new(),
+                    steps: vec![MacroStep {
+                        pos: [0.5, 0.5],
+                        delay_ms: 0,
+                    }],
+                });
+                let i = self.profile.controls.len() - 1;
+                self.selected = Some(i);
+                self.capture = Some(Slot::Button(i));
+                self.dirty = true;
+            }
         });
 
         let Some(i) = self.selected.filter(|&i| i < self.profile.controls.len()) else {
             ui.add_space(6.0);
-            ui.label(RichText::new("Chọn một nút trên hình để sửa, hoặc click chỗ trống để thêm nút mới.").weak());
+            ui.label(
+                RichText::new(tr(
+                    lang,
+                    "Select a button on the picture to edit, or click empty space to add one.",
+                    "Chọn một nút trên hình để sửa, hoặc click chỗ trống để thêm nút mới.",
+                ))
+                .weak(),
+            );
             self.list(ui);
             return action;
         };
         ui.add_space(4.0);
-        ui.label(RichText::new(kind_label(&self.profile.controls[i])).strong());
+        ui.label(RichText::new(kind_label(&self.profile.controls[i], self.language)).strong());
         match self.profile.controls[i].clone() {
-            Control::Joystick { mut radius, walk_key, .. } => {
-                for (d, name) in ["Lên", "Trái", "Xuống", "Phải"].iter().enumerate() {
+            Control::Joystick {
+                mut radius,
+                walk_key,
+                ..
+            } => {
+                for (d, name) in (if lang == Language::English {
+                    ["Up", "Left", "Down", "Right"]
+                } else {
+                    ["Lên", "Trái", "Xuống", "Phải"]
+                })
+                .iter()
+                .enumerate()
+                {
                     self.key_button(ui, Slot::Joy(i, d), name);
                 }
                 if walk_key.is_some() {
-                    self.key_button(ui, Slot::JoyWalk(i), "Đi chậm (giữ)");
-                } else if ui.small_button("+ Phím đi chậm").clicked() {
+                    self.key_button(
+                        ui,
+                        Slot::JoyWalk(i),
+                        tr(lang, "Walk (hold)", "Đi chậm (giữ)"),
+                    );
+                } else if ui
+                    .small_button(tr(lang, "+ Walk key", "+ Phím đi chậm"))
+                    .clicked()
+                {
                     self.assign(Slot::JoyWalk(i), "AltLeft");
                 }
-                if ui.add(egui::Slider::new(&mut radius, 0.03..=0.18).text("Bán kính")).changed() {
+                if ui
+                    .add(egui::Slider::new(&mut radius, 0.03..=0.18).text(tr(
+                        lang,
+                        "Radius",
+                        "Bán kính",
+                    )))
+                    .changed()
+                {
                     if let Control::Joystick { radius: r, .. } = &mut self.profile.controls[i] {
                         *r = radius;
                     }
@@ -496,10 +800,12 @@ impl Editor {
                 }
             }
             Control::Camera { .. } => {
-                ui.label("Kéo dấu + tới chỗ trống trên màn hình game (không đè lên nút). Độ nhạy chỉnh trong Cài đặt.");
+                ui.label(tr(lang, "Drag the + to an empty area of the game screen. Adjust sensitivity in Settings.", "Kéo dấu + tới chỗ trống trên màn hình game (không đè lên nút). Độ nhạy chỉnh trong Cài đặt."));
             }
-            Control::Tap { key, pos } | Control::Hold { key, pos } | Control::Toggle { key, pos } => {
-                self.key_button(ui, Slot::Button(i), "Phím:");
+            Control::Tap { key, pos }
+            | Control::Hold { key, pos }
+            | Control::Toggle { key, pos } => {
+                self.key_button(ui, Slot::Button(i), tr(lang, "Key:", "Phím:"));
                 let mut kind = match &self.profile.controls[i] {
                     Control::Tap { .. } => 0,
                     Control::Hold { .. } => 1,
@@ -507,9 +813,24 @@ impl Editor {
                 };
                 let before = kind;
                 ui.horizontal(|ui| {
-                    ui.selectable_value(&mut kind, 0, "Chạm nhanh").on_hover_text("Bấm phím = chạm 1 cái (nhảy, nạp đạn, …)");
-                    ui.selectable_value(&mut kind, 1, "Giữ").on_hover_text("Giữ phím = giữ ngón (bắn, chạy, …)");
-                    ui.selectable_value(&mut kind, 2, "Bật/tắt").on_hover_text("Bấm lần 1 giữ ngón, lần 2 nhả");
+                    ui.selectable_value(&mut kind, 0, tr(lang, "Tap", "Chạm nhanh"))
+                        .on_hover_text(tr(
+                            lang,
+                            "Press key to tap once",
+                            "Bấm phím = chạm 1 cái (nhảy, nạp đạn, …)",
+                        ));
+                    ui.selectable_value(&mut kind, 1, tr(lang, "Hold", "Giữ"))
+                        .on_hover_text(tr(
+                            lang,
+                            "Hold key to keep finger down",
+                            "Giữ phím = giữ ngón (bắn, chạy, …)",
+                        ));
+                    ui.selectable_value(&mut kind, 2, tr(lang, "Toggle", "Bật/tắt"))
+                        .on_hover_text(tr(
+                            lang,
+                            "Press once to hold, again to release",
+                            "Bấm lần 1 giữ ngón, lần 2 nhả",
+                        ));
                 });
                 if kind != before {
                     self.profile.controls[i] = match kind {
@@ -520,11 +841,64 @@ impl Editor {
                     self.dirty = true;
                 }
             }
+            Control::Macro { .. } => {
+                self.key_button(ui, Slot::Button(i), tr(lang, "Key:", "Phím:"));
+                ui.label(tr(lang, "Drag the macro marker to set the first step. Enter 0..1 coordinates for later steps.", "Kéo dấu macro trên hình để đặt bước đầu. Các bước còn lại nhập tọa độ 0..1."));
+                if let Control::Macro { steps, .. } = &mut self.profile.controls[i] {
+                    let mut remove = None;
+                    for (n, step) in steps.iter_mut().enumerate() {
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            ui.label(format!("{} {}", tr(lang, "Step", "Bước"), n + 1));
+                            if ui
+                                .small_button(tr(lang, "Place on picture", "Đặt trên hình"))
+                                .clicked()
+                            {
+                                self.place_step = Some((i, n));
+                            }
+                            if n > 0 && ui.small_button(tr(lang, "Delete", "Xoá")).clicked() {
+                                remove = Some(n);
+                            }
+                        });
+                        self.dirty |= ui
+                            .add(egui::Slider::new(&mut step.pos[0], 0.0..=1.0).text("X"))
+                            .changed();
+                        self.dirty |= ui
+                            .add(egui::Slider::new(&mut step.pos[1], 0.0..=1.0).text("Y"))
+                            .changed();
+                        self.dirty |= ui
+                            .add(egui::Slider::new(&mut step.delay_ms, 0..=2000).text(tr(
+                                lang,
+                                "Delay (ms)",
+                                "Chờ (ms)",
+                            )))
+                            .changed();
+                    }
+                    if let Some(n) = remove {
+                        steps.remove(n);
+                        self.place_step = None;
+                        self.dirty = true;
+                    }
+                    if steps.len() < 32
+                        && ui.button(tr(lang, "+ Tap step", "+ Bước chạm")).clicked()
+                    {
+                        steps.push(MacroStep {
+                            pos: steps.last().unwrap().pos,
+                            delay_ms: 100,
+                        });
+                        self.dirty = true;
+                    }
+                }
+            }
         }
-        if ui.button(RichText::new("Xoá").color(crate::BAD)).clicked() {
+        if ui
+            .button(RichText::new(tr(lang, "Delete", "Xoá")).color(crate::BAD))
+            .clicked()
+        {
             self.profile.controls.remove(i);
             self.selected = None;
             self.capture = None;
+            self.place_step = None;
             self.dirty = true;
         }
         self.list(ui);
@@ -532,23 +906,38 @@ impl Editor {
     }
 
     fn list(&mut self, ui: &mut egui::Ui) {
+        let lang = self.language;
         ui.add_space(8.0);
         ui.separator();
-        ui.label(RichText::new("Tất cả nút").strong());
-        egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
-            for i in 0..self.profile.controls.len() {
-                let c = &self.profile.controls[i];
-                let keys = match c {
-                    Control::Joystick { up, left, down, right, .. } => format!("{up}{left}{down}{right}"),
-                    Control::Camera { .. } => "chuột".into(),
-                    Control::Tap { key, .. } | Control::Hold { key, .. } | Control::Toggle { key, .. } => key.clone(),
-                };
-                let text = format!("{:<10} {}", keys, kind_label(c));
-                if ui.selectable_label(self.selected == Some(i), RichText::new(text).monospace()).clicked() {
-                    self.selected = Some(i);
+        ui.label(RichText::new(tr(lang, "All buttons", "Tất cả nút")).strong());
+        egui::ScrollArea::vertical()
+            .max_height(220.0)
+            .show(ui, |ui| {
+                for i in 0..self.profile.controls.len() {
+                    let c = &self.profile.controls[i];
+                    let keys = match c {
+                        Control::Joystick {
+                            up,
+                            left,
+                            down,
+                            right,
+                            ..
+                        } => format!("{up}{left}{down}{right}"),
+                        Control::Camera { .. } => tr(lang, "mouse", "chuột").into(),
+                        Control::Tap { key, .. }
+                        | Control::Hold { key, .. }
+                        | Control::Toggle { key, .. }
+                        | Control::Macro { key, .. } => key.clone(),
+                    };
+                    let text = format!("{:<10} {}", keys, kind_label(c, self.language));
+                    if ui
+                        .selectable_label(self.selected == Some(i), RichText::new(text).monospace())
+                        .clicked()
+                    {
+                        self.selected = Some(i);
+                    }
                 }
-            }
-        });
+            });
     }
 }
 
@@ -565,11 +954,17 @@ mod tests {
     use super::*;
 
     fn editor() -> Editor {
-        Editor::new(Profile::from_json(include_str!("../../profiles/freefire.json")).unwrap())
+        Editor::new(
+            Profile::from_json(include_str!("../../profiles/freefire.json")).unwrap(),
+            Language::English,
+        )
     }
 
     fn key_of(e: &Editor, name: &str) -> Option<usize> {
-        e.slots().into_iter().find(|s| e.get(*s) == name).and_then(|s| s.control())
+        e.slots()
+            .into_iter()
+            .find(|s| e.get(*s) == name)
+            .and_then(|s| s.control())
     }
 
     #[test]
@@ -586,7 +981,10 @@ mod tests {
     #[test]
     fn new_button_gets_key_and_profile_stays_valid() {
         let mut e = editor();
-        e.profile.controls.push(Control::Tap { key: String::new(), pos: [0.5, 0.5] });
+        e.profile.controls.push(Control::Tap {
+            key: String::new(),
+            pos: [0.5, 0.5],
+        });
         let i = e.profile.controls.len() - 1;
         e.assign(Slot::Button(i), "F");
         e.profile.validate().unwrap();

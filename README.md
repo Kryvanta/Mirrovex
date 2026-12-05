@@ -8,11 +8,11 @@
 
 ## Features
 
-- **Mirroring**: HEVC stream at up to 60 fps, hardware-decoded (VideoToolbox / D3D11VA), Low / Medium / Native quality, follows the iPhone's rotation.
+- **Mirroring**: HEVC stream at up to 60 fps, hardware-decoded (VideoToolbox / D3D11VA), Fast / Low / Medium / Native quality, follows the iPhone's rotation. Fast favors speed; Low and Medium use a sharper downscaling filter.
 - **Touch**: click, drag and swipe on the picture; up to 5 touches at once; real Home button.
 - **Game mode**: locks the mouse to the window. The mouse turns the camera, WASD drives the joystick, keys and mouse buttons press on-screen buttons.
 - **Key mapping editor**: click an empty spot to add a button and press its key, drag to move, set joystick and camera areas. Profiles are plain JSON.
-- **One-to-one mapping only**: one key press is one touch. No macros, auto-fire or recoil control.
+- **Macros**: in the key mapping editor, choose **+ Macro**, bind a key, then add up to 32 taps. Each step has X/Y coordinates and a delay after the previous tap is released (ms). A macro runs once per key press.
 
 ## Requirements
 
@@ -43,7 +43,11 @@ The Windows cross-build needs `rustup target add x86_64-pc-windows-gnu` and `bre
 
 ## Controls
 
+New installs open with English controls. Choose **Settings > Language / Ngôn ngữ** to switch between English and Vietnamese. Existing saved settings keep Vietnamese until changed.
+
 For Android, choose **Android** in Settings and reopen Mirrovex. ADB `screenrecord` provides H.264 video and ADB `input` sends a tap or swipe when the mouse is released. This path has higher latency and does not support simultaneous touches or game mode. Changing phone orientation may require reopening Mirrovex.
+
+If no picture appears, unlock the phone and check the USB cable. On iPhone, tap **Trust** and confirm Developer Mode; on Windows, check the Apple USB driver. On Android, allow USB debugging and verify that `adb devices` lists one authorized USB device. If Mirrovex reports a missing decoder, install `ffmpeg` for source builds or use a packaged release that includes it.
 
 | Key | Does |
 | --- | --- |

@@ -8,8 +8,8 @@ use std::{
 };
 
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, CursorGrab, Event, FontId, Key, Mesh, Modifiers, Pos2, Rect,
-    RichText, Sense, Stroke, TextureHandle, TextureOptions, Vec2, ViewportCommand,
+    self, Align2, Color32, CornerRadius, CursorGrab, Event, FontId, Key, Mesh, Modifiers, Pos2,
+    Rect, RichText, Sense, Stroke, TextureHandle, TextureOptions, Vec2, ViewportCommand,
 };
 use mv_device::{Button, DeviceEvent, DeviceIo};
 use mv_keymap::{Engine, Profile};
@@ -21,8 +21,8 @@ use crate::{decoder, editor, logbuf};
 
 /// While a finger is held, re-send the report at least this often.
 const HOLD_RESEND: Duration = Duration::from_millis(16);
-/// Throttle pure move-only HID updates to at most ~250 Hz while sending presses/releases at once.
-const MOVE_MIN_INTERVAL: Duration = Duration::from_millis(4);
+/// Cap move-only HID updates without adding a full UI frame of mouse latency.
+const MOVE_MIN_INTERVAL: Duration = Duration::from_millis(2);
 const BUNDLED_PROFILE: &str = include_str!("../../profiles/freefire.json");
 const SETTINGS_KEY: &str = "mirrovex.settings";
 
@@ -41,6 +41,58 @@ pub enum DeviceKind {
     Android,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum Language {
+    #[default]
+    English,
+    Vietnamese,
+}
+
+pub(crate) fn tr(
+    language: Language,
+    english: &'static str,
+    vietnamese: &'static str,
+) -> &'static str {
+    match language {
+        Language::English => english,
+        Language::Vietnamese => vietnamese,
+    }
+}
+
+enum StatusSource {
+    Starting,
+    Looking,
+    Device(String),
+    Connected { kind: DeviceKind, udid: String },
+    Retrying(String),
+}
+
+impl StatusSource {
+    fn text(&self, language: Language) -> String {
+        match self {
+            Self::Starting => tr(language, "Starting...", "Đang khởi động…").into(),
+            Self::Looking => tr(language, "Looking for phone...", "Đang tìm điện thoại...").into(),
+            Self::Device(s) => translate_status(s, language),
+            Self::Connected { kind, udid } => {
+                let name = match kind {
+                    DeviceKind::Iphone => "iPhone",
+                    DeviceKind::Android => "Android",
+                };
+                format!(
+                    "{} {name} {}",
+                    tr(language, "Connected to", "Đã kết nối"),
+                    &udid[..udid.len().min(8)]
+                )
+            }
+            Self::Retrying(s) => format!(
+                "{}: {}",
+                translate_status(s, language),
+                tr(language, "retrying...", "đang thử lại…")
+            ),
+        }
+    }
+}
+
 impl Quality {
     fn max_height(self) -> Option<u32> {
         match self {
@@ -50,12 +102,20 @@ impl Quality {
             Quality::Native => None,
         }
     }
-    fn label(self) -> &'static str {
+    fn label(self, language: Language) -> &'static str {
         match self {
-            Quality::Fast => "Nhanh (960): ít trễ nhất",
-            Quality::Low => "Thấp (1280): máy yếu",
-            Quality::Medium => "Vừa (1920)",
-            Quality::Native => "Gốc: nét nhất",
+            Quality::Fast => tr(
+                language,
+                "Fast (960): lowest latency",
+                "Nhanh (960): ít trễ nhất",
+            ),
+            Quality::Low => tr(
+                language,
+                "Low (1280): slower computers",
+                "Thấp (1280): máy yếu",
+            ),
+            Quality::Medium => tr(language, "Medium (1920)", "Vừa (1920)"),
+            Quality::Native => tr(language, "Native: sharpest", "Gốc: nét nhất"),
         }
     }
 }
@@ -84,12 +144,13 @@ pub struct Settings {
     #[serde(default = "default_hw_decode")]
     pub hw_decode: bool,
     pub device: DeviceKind,
+    pub language: Language,
     pub overlay: bool,
     /// `None` = bundled Free Fire profile.
     pub profile_path: Option<String>,
 }
 
-const SETTINGS_VERSION: u32 = 3;
+const SETTINGS_VERSION: u32 = 4;
 
 impl Default for Settings {
     fn default() -> Self {
@@ -99,9 +160,14 @@ impl Default for Settings {
             camera_y_scale: 1.0,
             invert_x: false,
             invert_y: false,
-            quality: if cfg!(windows) { Quality::Fast } else { Quality::Medium },
+            quality: if cfg!(windows) {
+                Quality::Fast
+            } else {
+                Quality::Medium
+            },
             hw_decode: default_hw_decode(),
             device: DeviceKind::Iphone,
+            language: Language::English,
             overlay: true,
             profile_path: None,
         }
@@ -119,6 +185,9 @@ impl Settings {
         if self.version < 3 && cfg!(windows) {
             self.hw_decode = false;
             self.quality = Quality::Fast;
+        }
+        if self.version < 4 {
+            self.language = Language::Vietnamese;
         }
         self.version = SETTINGS_VERSION;
         self
@@ -145,6 +214,7 @@ pub struct MirrovexApp {
     // device state
     ready: bool,
     status: String,
+    status_source: StatusSource,
     status_is_error: bool,
     orientation: Orientation,
     touches: TouchState,
@@ -173,10 +243,15 @@ pub struct MirrovexApp {
     editor: Option<editor::Editor>,
 }
 
-fn load_profile(path: Option<&str>) -> Result<Profile, String> {
+fn load_profile(path: Option<&str>, language: Language) -> Result<Profile, String> {
     match path {
         Some(p) => {
-            let json = std::fs::read_to_string(p).map_err(|e| format!("Không đọc được {p}: {e}"))?;
+            let json = std::fs::read_to_string(p).map_err(|e| {
+                format!(
+                    "{} {p}: {e}",
+                    tr(language, "Could not read", "Không đọc được")
+                )
+            })?;
             Profile::from_json(&json).map_err(|e| format!("{p}: {e}"))
         }
         None => Profile::from_json(BUNDLED_PROFILE),
@@ -194,15 +269,23 @@ pub(crate) fn key_name(k: Key) -> String {
 
 impl MirrovexApp {
     pub fn new(cc: &eframe::CreationContext<'_>, logs: logbuf::LogLines) -> Self {
-        let settings: Settings =
-            cc.storage.and_then(|s| eframe::get_value::<Settings>(s, SETTINGS_KEY)).map(Settings::migrate).unwrap_or_default();
-        let (profile, profile_error) = match load_profile(settings.profile_path.as_deref()) {
-            Ok(p) => (p, None),
-            Err(e) => {
-                log::warn!("{e} - dùng profile Free Fire mặc định");
-                (load_profile(None).expect("bundled profile"), Some(e))
-            }
-        };
+        let settings: Settings = cc
+            .storage
+            .and_then(|s| eframe::get_value::<Settings>(s, SETTINGS_KEY))
+            .map(Settings::migrate)
+            .unwrap_or_default();
+        let (profile, profile_error) =
+            match load_profile(settings.profile_path.as_deref(), settings.language) {
+                Ok(p) => (p, None),
+                Err(e) => {
+                    log::warn!("{e} - dùng profile Free Fire mặc định");
+                    (
+                        load_profile(None, settings.language).expect("bundled profile"),
+                        Some(e),
+                    )
+                }
+            };
+        let language = settings.language;
         let mut app = Self {
             logs,
             quality_running: settings.quality,
@@ -217,7 +300,8 @@ impl MirrovexApp {
             decode_ms: None,
             _decoder: None,
             ready: false,
-            status: "Đang khởi động…".into(),
+            status: tr(language, "Starting...", "Đang khởi động…").into(),
+            status_source: StatusSource::Starting,
             status_is_error: false,
             orientation: Orientation::Portrait,
             touches: TouchState::new(),
@@ -246,7 +330,8 @@ impl MirrovexApp {
     fn apply_camera_tuning(&mut self) {
         let sx = self.settings.camera_scale;
         let sy = sx * self.settings.camera_y_scale;
-        self.engine.set_camera_tuning_xy(sx, sy, [self.settings.invert_x, self.settings.invert_y]);
+        self.engine
+            .set_camera_tuning_xy(sx, sy, [self.settings.invert_x, self.settings.invert_y]);
     }
 
     fn start_backend(&mut self, ctx: &egui::Context) {
@@ -259,7 +344,10 @@ impl MirrovexApp {
         let (touch_tx, touch_rx) = tmpsc::unbounded_channel::<Vec<Contact>>();
         let (event_tx, event_rx) = mpsc::channel::<DeviceEvent>();
         let (button_tx, button_rx) = tmpsc::unbounded_channel::<Button>();
-        let codec = match self.settings.device { DeviceKind::Iphone => decoder::Codec::Hevc, DeviceKind::Android => decoder::Codec::H264 };
+        let codec = match self.settings.device {
+            DeviceKind::Iphone => decoder::Codec::Hevc,
+            DeviceKind::Android => decoder::Codec::H264,
+        };
         match decoder::spawn(
             video_rx,
             self.settings.quality.max_height(),
@@ -273,17 +361,32 @@ impl MirrovexApp {
                 self.decode_ms = Some(latency_ms);
             }
             Err(e) => {
-                self.fatal = Some(format!("Không chạy được ffmpeg: {e:#}"));
+                self.fatal = Some(format!(
+                    "{}: {e:#}",
+                    tr(
+                        self.settings.language,
+                        "Could not start ffmpeg",
+                        "Không chạy được ffmpeg"
+                    )
+                ));
                 return;
             }
         }
         self.quality_running = self.settings.quality;
         self.hw_decode_running = self.settings.hw_decode;
         self.device_running = self.settings.device;
-        let io = DeviceIo { video: video_tx, touches: touch_rx, buttons: button_rx, events: event_tx };
+        let io = DeviceIo {
+            video: video_tx,
+            touches: touch_rx,
+            buttons: button_rx,
+            events: event_tx,
+        };
         let repaint = ctx.clone();
         let _ = thread::Builder::new().name("device".into()).spawn(move || {
-            let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio");
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .expect("tokio");
             match codec {
                 decoder::Codec::Hevc => rt.block_on(mv_device::run(io)),
                 decoder::Codec::H264 => crate::android::run(io),
@@ -311,8 +414,13 @@ impl MirrovexApp {
         self.video_rect = None;
         self.orientation = Orientation::Portrait;
         self.touches = TouchState::new();
-        self.status = "Đang tìm điện thoại...".into();
+        self.set_status(StatusSource::Looking);
         self.start_backend(ctx);
+    }
+
+    fn set_status(&mut self, source: StatusSource) {
+        self.status = source.text(self.settings.language);
+        self.status_source = source;
     }
 
     // ---------------------------------------------------------------- device + touches
@@ -323,14 +431,16 @@ impl MirrovexApp {
         for ev in evs {
             match ev {
                 DeviceEvent::Status(s) => {
-                    self.status = translate_status(&s);
+                    self.set_status(StatusSource::Device(s));
                     self.status_is_error = false;
                 }
                 DeviceEvent::Ready { udid } => {
                     self.ready = true;
                     self.status_is_error = false;
-                    let name = match self.device_running { DeviceKind::Iphone => "iPhone", DeviceKind::Android => "Android" };
-                    self.status = format!("Đã kết nối {name} {}", &udid[..udid.len().min(8)]);
+                    self.set_status(StatusSource::Connected {
+                        kind: self.device_running,
+                        udid,
+                    });
                 }
                 DeviceEvent::Rotation(deg) => {
                     let o = Orientation::from_degrees(deg);
@@ -343,7 +453,7 @@ impl MirrovexApp {
                     self.ready = false;
                     self.touches = TouchState::new();
                     self.mouse_down = false;
-                    self.status = format!("{}: đang thử lại…", translate_status(&e));
+                    self.set_status(StatusSource::Retrying(e));
                     self.status_is_error = true;
                 }
             }
@@ -433,7 +543,9 @@ impl MirrovexApp {
         if !self.ready {
             return;
         }
-        let used = self.engine.key(name, pressed, Instant::now(), &mut self.touches);
+        let now = Instant::now();
+        let used = self.engine.key(name, pressed, now, &mut self.touches);
+        self.engine.tick(now, &mut self.touches);
         if pressed {
             log::debug!("game key {name}{}", if used { "" } else { " (not mapped)" });
         }
@@ -445,16 +557,24 @@ impl MirrovexApp {
     /// Size of the picture as the player sees it (rotated), in native pixels.
     fn view_size(&self) -> (f32, f32) {
         let [w, h] = self.native_size;
-        if self.orientation.is_landscape() { (h as f32, w as f32) } else { (w as f32, h as f32) }
+        if self.orientation.is_landscape() {
+            (h as f32, w as f32)
+        } else {
+            (w as f32, h as f32)
+        }
     }
 
     fn poll_frame(&mut self, ctx: &egui::Context) {
         let Some(frames) = &self.frames else { return };
-        let Some(frame) = frames.lock().unwrap().take() else { return };
+        let Some(frame) = frames.lock().unwrap().take() else {
+            return;
+        };
         let size = frame.image.size;
         match &mut self.texture {
             Some(t) => t.set(frame.image, TextureOptions::LINEAR),
-            None => self.texture = Some(ctx.load_texture("iphone", frame.image, TextureOptions::LINEAR)),
+            None => {
+                self.texture = Some(ctx.load_texture("iphone", frame.image, TextureOptions::LINEAR))
+            }
         }
         if size != self.native_size {
             self.native_size = size;
@@ -470,7 +590,10 @@ impl MirrovexApp {
 
     fn view_point(&self, pos: Pos2, clamp: bool) -> Option<ViewPoint> {
         let r = self.video_rect?;
-        let (u, v) = ((pos.x - r.min.x) / r.width(), (pos.y - r.min.y) / r.height());
+        let (u, v) = (
+            (pos.x - r.min.x) / r.width(),
+            (pos.y - r.min.y) / r.height(),
+        );
         if !clamp && !((0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v)) {
             return None;
         }
@@ -487,9 +610,16 @@ impl MirrovexApp {
         let mut moved = false;
         for ev in events {
             match ev {
-                Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, .. } => {
+                Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    ..
+                } => {
                     // Only on the picture itself, not on a panel or window above it.
-                    let on_picture = ctx.layer_id_at(pos).is_none_or(|l| l.order == egui::Order::Background);
+                    let on_picture = ctx
+                        .layer_id_at(pos)
+                        .is_none_or(|l| l.order == egui::Order::Background);
                     if let (true, Some(p)) = (on_picture, self.view_point(pos, false)) {
                         let d = self.orientation.view_to_device(p);
                         log::debug!("touch down ({:.3},{:.3}) -> ({},{})", p.u, p.v, d.x, d.y);
@@ -505,9 +635,12 @@ impl MirrovexApp {
                         moved = true;
                     }
                 }
-                Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, .. }
-                    if self.mouse_down =>
-                {
+                Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    ..
+                } if self.mouse_down => {
                     if let Some(p) = self.view_point(pos, true) {
                         let _ = self.touches.set(0, self.orientation.view_to_device(p));
                     }
@@ -558,8 +691,9 @@ impl MirrovexApp {
     // ---------------------------------------------------------------- UI
 
     fn toolbar(&mut self, ctx: &egui::Context) {
+        let lang = self.settings.language;
         egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let (dot, text) = if self.ready {
                     (crate::GOOD, self.status.clone())
                 } else if self.status_is_error || self.fatal.is_some() {
@@ -571,7 +705,11 @@ impl MirrovexApp {
                 ui.painter().circle_filled(r.center(), 5.0, dot);
                 ui.label(RichText::new(text).strong());
                 if self.ready {
-                    let ms = self.decode_ms.as_ref().map(|a| a.load(Ordering::Relaxed)).unwrap_or(0);
+                    let ms = self
+                        .decode_ms
+                        .as_ref()
+                        .map(|a| a.load(Ordering::Relaxed))
+                        .unwrap_or(0);
                     let stats = if ms > 0 {
                         format!("{} fps - {} ms", self.fps, ms)
                     } else {
@@ -580,55 +718,104 @@ impl MirrovexApp {
                     ui.label(RichText::new(stats).weak());
                 }
 
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.toggle_value(&mut self.show_log, "Nhật ký");
-                    ui.toggle_value(&mut self.show_settings, "Cài đặt");
-                    let editing = self.editor.is_some();
-                    if ui
-                        .add(egui::Button::new("Sửa phím").selected(editing))
-                        .on_hover_text("Tự đặt nút lên màn hình và gán phím")
-                        .clicked()
-                    {
-                        if editing {
-                            self.editor = None;
-                        } else {
-                            self.set_game_mode(ctx, false);
-                            self.lift_all();
-                            self.editor = Some(editor::Editor::new(self.engine.profile().clone()));
-                        }
+                ui.toggle_value(&mut self.show_log, tr(lang, "Log", "Nhật ký"));
+                ui.toggle_value(&mut self.show_settings, tr(lang, "Settings", "Cài đặt"));
+                let editing = self.editor.is_some();
+                if ui
+                    .add(egui::Button::new(tr(lang, "Edit keys", "Sửa phím")).selected(editing))
+                    .on_hover_text(tr(
+                        lang,
+                        "Place buttons on the screen and assign keys",
+                        "Tự đặt nút lên màn hình và gán phím",
+                    ))
+                    .clicked()
+                {
+                    if editing {
+                        self.editor = None;
+                    } else {
+                        self.set_game_mode(ctx, false);
+                        self.lift_all();
+                        self.editor =
+                            Some(editor::Editor::new(self.engine.profile().clone(), lang));
                     }
-                    ui.separator();
-                    if ui.add_enabled(self.ready, egui::Button::new("Home")).on_hover_text("Nút Home (phím H)").clicked() {
-                        self.home_swipe();
-                    }
-                    if ui.add_enabled(self.device_running == DeviceKind::Iphone, egui::Button::new("Xoay")).on_hover_text("Xoay hình iPhone bằng tay (phím R)").clicked() {
-                        let o = self.orientation.next();
-                        self.set_orientation(o);
-                    }
-                    ui.toggle_value(&mut self.settings.overlay, "Vị trí phím").on_hover_text("Trong chế độ game: hiện vòng tròn ở vị trí mỗi phím (F1)");
-                    let mut game = self.game_mode;
-                    let label = RichText::new("Chế độ game").strong();
-                    if ui
-                        .add_enabled(self.ready && self.device_running == DeviceKind::Iphone, egui::Button::new(label).selected(game))
-                        .on_hover_text(format!(
-                            "Khoá chuột vào cửa sổ: chuột = camera, bàn phím = các nút trong game.\nBật/tắt: phím {}  ·  Thoát: Esc",
-                            mv_keymap::short_label(self.engine.toggle_key())
-                        ))
-                        .clicked()
-                    {
-                        game = !game;
-                        self.set_game_mode(ctx, game);
-                    }
-                });
+                }
+                ui.separator();
+                if ui
+                    .add_enabled(self.ready, egui::Button::new("Home"))
+                    .on_hover_text(tr(lang, "Home button (H)", "Nút Home (phím H)"))
+                    .clicked()
+                {
+                    self.home_swipe();
+                }
+                if ui
+                    .add_enabled(
+                        self.device_running == DeviceKind::Iphone,
+                        egui::Button::new(tr(lang, "Rotate", "Xoay")),
+                    )
+                    .on_hover_text(tr(
+                        lang,
+                        "Rotate the iPhone picture (R)",
+                        "Xoay hình iPhone bằng tay (phím R)",
+                    ))
+                    .clicked()
+                {
+                    let o = self.orientation.next();
+                    self.set_orientation(o);
+                }
+                ui.toggle_value(
+                    &mut self.settings.overlay,
+                    tr(lang, "Key positions", "Vị trí phím"),
+                )
+                .on_hover_text(tr(
+                    lang,
+                    "Show mapped key positions in game mode (F1)",
+                    "Trong chế độ game: hiện vòng tròn ở vị trí mỗi phím (F1)",
+                ));
+                let mut game = self.game_mode;
+                let label = RichText::new(tr(lang, "Game mode", "Chế độ game")).strong();
+                let toggle = mv_keymap::short_label(self.engine.toggle_key());
+                if ui
+                    .add_enabled(
+                        self.ready && self.device_running == DeviceKind::Iphone,
+                        egui::Button::new(label).selected(game),
+                    )
+                    .on_hover_text(format!(
+                        "{}\n{} {toggle}; {} Esc",
+                        tr(
+                            lang,
+                            "Capture mouse: mouse moves camera, keys press game buttons.",
+                            "Khoá chuột vào cửa sổ: chuột điều khiển camera, bàn phím bấm nút game."
+                        ),
+                        tr(lang, "Toggle:", "Bật/tắt:"),
+                        tr(lang, "Exit:", "Thoát:")
+                    ))
+                    .clicked()
+                {
+                    game = !game;
+                    self.set_game_mode(ctx, game);
+                }
             });
         });
     }
 
     fn settings_window(&mut self, ctx: &egui::Context) {
+        let lang = self.settings.language;
         let mut open = self.show_settings;
-        egui::Window::new("Cài đặt").open(&mut open).resizable(false).collapsible(false).default_width(340.0).show(ctx, |ui| {
-            ui.heading("Thiết bị");
-            egui::ComboBox::from_label("Nền tảng").selected_text(match self.settings.device { DeviceKind::Iphone => "iPhone", DeviceKind::Android => "Android" }).show_ui(ui, |ui| {
+        egui::Window::new(tr(lang, "Settings", "Cài đặt")).open(&mut open).resizable(false).collapsible(false).default_width(340.0).show(ctx, |ui| {
+            egui::ComboBox::from_label("Language / Ngôn ngữ")
+                .selected_text(match self.settings.language { Language::English => "English", Language::Vietnamese => "Tiếng Việt" })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.settings.language, Language::English, "English");
+                    ui.selectable_value(&mut self.settings.language, Language::Vietnamese, "Tiếng Việt");
+                });
+            if self.settings.language != lang {
+                self.status = self.status_source.text(self.settings.language);
+                if let Some(editor) = self.editor.as_mut() {
+                    editor.set_language(self.settings.language);
+                }
+            }
+            ui.heading(tr(lang, "Device", "Thiết bị"));
+            egui::ComboBox::from_label(tr(lang, "Platform", "Nền tảng")).selected_text(match self.settings.device { DeviceKind::Iphone => "iPhone", DeviceKind::Android => "Android" }).show_ui(ui, |ui| {
                 ui.selectable_value(&mut self.settings.device, DeviceKind::Iphone, "iPhone");
                 ui.selectable_value(&mut self.settings.device, DeviceKind::Android, "Android");
             });
@@ -636,23 +823,23 @@ impl MirrovexApp {
                 self.restart_backend(ctx);
             }
             if self.settings.device == DeviceKind::Android {
-                ui.label("Android dùng ADB: hỗ trợ chạm và vuốt một ngón; chưa hỗ trợ game mode hoặc đa điểm.");
+                ui.label(tr(lang, "Android uses ADB: one-finger taps and swipes only; no game mode or multi-touch.", "Android dùng ADB: hỗ trợ chạm và vuốt một ngón; chưa hỗ trợ game mode hoặc đa điểm."));
             }
             ui.add_space(8.0);
-            ui.heading("Profile phím");
+            ui.heading(tr(lang, "Key profile", "Profile phím"));
             ui.label(RichText::new(&self.engine.profile().name).strong());
             ui.label(match &self.settings.profile_path {
                 Some(p) => format!("File: {p}"),
-                None => "Profile có sẵn trong app".into(),
+                None => tr(lang, "Bundled profile", "Profile có sẵn trong app").into(),
             });
             ui.horizontal(|ui| {
-                if ui.button("Mở file JSON…").clicked()
+                if ui.button(tr(lang, "Open JSON file...", "Mở file JSON…")).clicked()
                     && let Some(path) = rfd::FileDialog::new().add_filter("Profile Mirrovex", &["json"]).pick_file()
                 {
                     let path = path.display().to_string();
                     self.apply_profile(Some(path));
                 }
-                if self.settings.profile_path.is_some() && ui.button("Về Free Fire mặc định").clicked() {
+                if self.settings.profile_path.is_some() && ui.button(tr(lang, "Use default Free Fire profile", "Về Free Fire mặc định")).clicked() {
                     self.apply_profile(None);
                 }
             });
@@ -661,18 +848,18 @@ impl MirrovexApp {
             }
 
             ui.add_space(8.0);
-            ui.heading("Camera (chuột)");
+            ui.heading(tr(lang, "Camera (mouse)", "Camera (chuột)"));
             let mut changed = ui
-                .add(egui::Slider::new(&mut self.settings.camera_scale, 0.1..=8.0).logarithmic(true).text("Độ nhạy"))
+                .add(egui::Slider::new(&mut self.settings.camera_scale, 0.1..=8.0).logarithmic(true).text(tr(lang, "Sensitivity", "Độ nhạy")))
                 .changed();
             changed |= ui
-                .add(egui::Slider::new(&mut self.settings.camera_y_scale, 0.2..=3.0).logarithmic(true).text("Tỉ lệ trục dọc (Y)"))
+                .add(egui::Slider::new(&mut self.settings.camera_y_scale, 0.2..=3.0).logarithmic(true).text(tr(lang, "Vertical scale (Y)", "Tỉ lệ trục dọc (Y)")))
                 .changed();
             ui.horizontal(|ui| {
-                changed |= ui.checkbox(&mut self.settings.invert_x, "Đảo trục ngang").changed();
-                changed |= ui.checkbox(&mut self.settings.invert_y, "Đảo trục dọc").changed();
+                changed |= ui.checkbox(&mut self.settings.invert_x, tr(lang, "Invert horizontal", "Đảo trục ngang")).changed();
+                changed |= ui.checkbox(&mut self.settings.invert_y, tr(lang, "Invert vertical", "Đảo trục dọc")).changed();
             });
-            if ui.small_button("Mặc định").clicked() {
+            if ui.small_button(tr(lang, "Defaults", "Mặc định")).clicked() {
                 let d = Settings::default();
                 (self.settings.camera_scale, self.settings.camera_y_scale, self.settings.invert_x, self.settings.invert_y) =
                     (d.camera_scale, d.camera_y_scale, d.invert_x, d.invert_y);
@@ -683,33 +870,33 @@ impl MirrovexApp {
             }
 
             ui.add_space(8.0);
-            ui.heading("Hình ảnh");
-            egui::ComboBox::from_label("Độ nét")
-                .selected_text(self.settings.quality.label())
+            ui.heading(tr(lang, "Picture", "Hình ảnh"));
+            egui::ComboBox::from_label(tr(lang, "Quality", "Độ nét"))
+                .selected_text(self.settings.quality.label(lang))
                 .show_ui(ui, |ui| {
                     for q in [Quality::Fast, Quality::Low, Quality::Medium, Quality::Native] {
-                        ui.selectable_value(&mut self.settings.quality, q, q.label());
+                        ui.selectable_value(&mut self.settings.quality, q, q.label(lang));
                     }
                 });
-            ui.checkbox(&mut self.settings.hw_decode, "Giải mã bằng GPU (HW)")
-                .on_hover_text("Tắt trên Windows để giảm trễ đọc ngược GPU; bật nếu CPU yếu");
+            ui.checkbox(&mut self.settings.hw_decode, tr(lang, "GPU decoding (HW)", "Giải mã bằng GPU (HW)"))
+                .on_hover_text(tr(lang, "Turn off on Windows to reduce GPU readback latency; turn on for slower CPUs", "Tắt trên Windows để giảm trễ đọc ngược GPU; bật nếu CPU yếu"));
             if self.settings.quality != self.quality_running || self.settings.hw_decode != self.hw_decode_running {
                 self.restart_backend(ctx);
             }
             if self.native_size[0] > 0 {
-                ui.label(RichText::new(format!("Đang giải mã {}×{}", self.native_size[0], self.native_size[1])).weak());
+                ui.label(RichText::new(format!("{} {}×{}", tr(lang, "Decoding", "Đang giải mã"), self.native_size[0], self.native_size[1])).weak());
             }
 
             ui.add_space(8.0);
-            ui.heading("Phím tắt");
+            ui.heading(tr(lang, "Shortcuts", "Phím tắt"));
             egui::Grid::new("keys").num_columns(2).spacing([16.0, 2.0]).show(ui, |ui| {
                 let toggle = mv_keymap::short_label(self.engine.toggle_key());
                 for (k, v) in [
-                    (toggle.as_str(), "Bật/tắt chế độ game"),
-                    ("Esc", "Thoát chế độ game"),
-                    ("F1", "Hiện/ẩn vị trí phím"),
-                    ("R / H", "Xoay hình / Home (ngoài chế độ game)"),
-                    ("Click, kéo", "Chạm, vuốt (ngoài chế độ game)"),
+                    (toggle.as_str(), tr(lang, "Toggle game mode", "Bật/tắt chế độ game")),
+                    ("Esc", tr(lang, "Leave game mode", "Thoát chế độ game")),
+                    ("F1", tr(lang, "Show/hide key positions", "Hiện/ẩn vị trí phím")),
+                    ("R / H", tr(lang, "Rotate / Home (outside game mode)", "Xoay hình / Home (ngoài chế độ game)")),
+                    (tr(lang, "Click, drag", "Click, kéo"), tr(lang, "Tap, swipe (outside game mode)", "Chạm, vuốt (ngoài chế độ game)")),
                 ] {
                     ui.label(RichText::new(k).monospace());
                     ui.label(v);
@@ -721,13 +908,14 @@ impl MirrovexApp {
     }
 
     fn apply_profile(&mut self, path: Option<String>) {
-        match load_profile(path.as_deref()) {
+        match load_profile(path.as_deref(), self.settings.language) {
             Ok(p) => {
                 log::info!("profile: {}", p.name);
                 self.lift_all();
                 self.engine = Engine::new(p);
                 self.apply_camera_tuning();
-                self.engine.set_orientation(self.orientation, &mut self.touches);
+                self.engine
+                    .set_orientation(self.orientation, &mut self.touches);
                 self.update_aspect();
                 self.settings.profile_path = path;
                 self.profile_error = None;
@@ -737,28 +925,36 @@ impl MirrovexApp {
     }
 
     fn editor_panel(&mut self, ctx: &egui::Context) {
-        let Some(ed) = self.editor.as_mut() else { return };
+        let Some(ed) = self.editor.as_mut() else {
+            return;
+        };
+        ed.set_language(self.settings.language);
         let mut action = editor::Action::None;
-        egui::SidePanel::right("editor").resizable(false).exact_width(300.0).show(ctx, |ui| {
-            action = ed.panel(ui);
-        });
+        egui::SidePanel::right("editor")
+            .resizable(false)
+            .exact_width(300.0)
+            .show(ctx, |ui| {
+                action = ed.panel(ui);
+            });
         match action {
             editor::Action::None => {}
             editor::Action::Cancel => self.editor = None,
-            editor::Action::Save(profile) => match editor::save_profile(&profile) {
-                Ok(path) => {
-                    let path = path.display().to_string();
-                    log::info!("profile saved: {path}");
-                    self.apply_profile(Some(path));
-                    self.editor = None;
-                }
-                Err(e) => {
-                    log::warn!("save profile: {e}");
-                    if let Some(ed) = self.editor.as_mut() {
-                        ed.set_error(e);
+            editor::Action::Save(profile) => {
+                match editor::save_profile(&profile, self.settings.language) {
+                    Ok(path) => {
+                        let path = path.display().to_string();
+                        log::info!("profile saved: {path}");
+                        self.apply_profile(Some(path));
+                        self.editor = None;
+                    }
+                    Err(e) => {
+                        log::warn!("save profile: {e}");
+                        if let Some(ed) = self.editor.as_mut() {
+                            ed.set_error(e);
+                        }
                     }
                 }
-            },
+            }
         }
     }
 
@@ -766,97 +962,173 @@ impl MirrovexApp {
         if !self.show_log {
             return;
         }
-        egui::TopBottomPanel::bottom("log").resizable(true).default_height(160.0).show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Nhật ký").strong());
-                ui.label(RichText::new(logbuf::log_path().display().to_string()).weak().small());
-                if ui.small_button("Chép").on_hover_text("Chép nhật ký để gửi báo lỗi").clicked() {
-                    let text: Vec<String> = self.logs.snapshot().into_iter().map(|(_, l)| l).collect();
-                    ctx.copy_text(text.join("\n"));
-                }
+        egui::TopBottomPanel::bottom("log")
+            .resizable(true)
+            .default_height(160.0)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(tr(self.settings.language, "Log", "Nhật ký")).strong());
+                    ui.label(
+                        RichText::new(logbuf::log_path().display().to_string())
+                            .weak()
+                            .small(),
+                    );
+                    if ui
+                        .small_button(tr(self.settings.language, "Copy", "Chép"))
+                        .on_hover_text(tr(
+                            self.settings.language,
+                            "Copy log for a bug report",
+                            "Chép nhật ký để gửi báo lỗi",
+                        ))
+                        .clicked()
+                    {
+                        let text: Vec<String> =
+                            self.logs.snapshot().into_iter().map(|(_, l)| l).collect();
+                        ctx.copy_text(text.join("\n"));
+                    }
+                });
+                egui::ScrollArea::vertical()
+                    .stick_to_bottom(true)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for (level, line) in self.logs.snapshot() {
+                            let c = match level {
+                                log::Level::Error => crate::BAD,
+                                log::Level::Warn => crate::WARN,
+                                _ => ui.visuals().text_color(),
+                            };
+                            ui.label(RichText::new(line).monospace().small().color(c));
+                        }
+                    });
             });
-            egui::ScrollArea::vertical().stick_to_bottom(true).auto_shrink([false, false]).show(ui, |ui| {
-                for (level, line) in self.logs.snapshot() {
-                    let c = match level {
-                        log::Level::Error => crate::BAD,
-                        log::Level::Warn => crate::WARN,
-                        _ => ui.visuals().text_color(),
-                    };
-                    ui.label(RichText::new(line).monospace().small().color(c));
-                }
-            });
-        });
     }
 
     fn picture(&mut self, ctx: &egui::Context) {
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(crate::PAGE)).show(ctx, |ui| {
-            let avail = ui.max_rect();
-            if let Some(msg) = &self.fatal {
-                let msg = msg.clone();
-                ui.allocate_new_ui(egui::UiBuilder::new().max_rect(avail.shrink(40.0)), |ui| {
-                    ui.vertical_centered(|ui| {
-                        ui.add_space(avail.height() * 0.25);
-                        ui.label(RichText::new("Chưa chạy được").size(22.0).color(crate::WARN));
-                        ui.add_space(8.0);
-                        ui.label(RichText::new(msg).size(15.0));
-                        ui.add_space(12.0);
-                        if ui.button("Thử lại").clicked() {
-                            self.start_backend(ctx);
-                        }
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(crate::PAGE))
+            .show(ctx, |ui| {
+                let avail = ui.max_rect();
+                if let Some(msg) = &self.fatal {
+                    let msg = msg.clone();
+                    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(avail.shrink(40.0)), |ui| {
+                        ui.vertical_centered(|ui| {
+                            ui.add_space(avail.height() * 0.25);
+                            ui.label(
+                                RichText::new(tr(
+                                    self.settings.language,
+                                    "Could not start",
+                                    "Chưa chạy được",
+                                ))
+                                .size(22.0)
+                                .color(crate::WARN),
+                            );
+                            ui.add_space(8.0);
+                            ui.label(RichText::new(msg).size(15.0));
+                            ui.add_space(12.0);
+                            if ui
+                                .button(tr(self.settings.language, "Retry", "Thử lại"))
+                                .clicked()
+                            {
+                                self.start_backend(ctx);
+                            }
+                        });
                     });
-                });
-                self.video_rect = None;
-                return;
-            }
-            let (vw, vh) = self.view_size();
-            let Some(tex) = self.texture.as_ref().filter(|_| vw > 0.0 && self.ready) else {
+                    self.video_rect = None;
+                    return;
+                }
+                let (vw, vh) = self.view_size();
+                let Some(tex) = self.texture.as_ref().filter(|_| vw > 0.0 && self.ready) else {
+                    if let Some(ed) = self.editor.as_mut() {
+                        // No picture yet: edit on an empty landscape frame of the phone's shape.
+                        let (vw, vh) = (2622.0, 1206.0);
+                        let s = (avail.width() / vw).min(avail.height() / vh);
+                        let rect =
+                            Rect::from_center_size(avail.center(), Vec2::new(vw * s, vh * s));
+                        ui.painter().rect_filled(
+                            rect,
+                            CornerRadius::same(crate::R_CARD),
+                            crate::RAISED,
+                        );
+                        ui.painter().text(
+                            rect.center(),
+                            Align2::CENTER_CENTER,
+                            tr(
+                                self.settings.language,
+                                "No device picture yet - you can still edit keys",
+                                "Chưa có hình thiết bị - vẫn sửa phím được",
+                            ),
+                            FontId::proportional(16.0),
+                            Color32::from_gray(120),
+                        );
+                        self.video_rect = Some(rect);
+                        ed.picture_input(ui, rect);
+                        ed.draw(ui.painter(), rect);
+                    } else {
+                        self.video_rect = None;
+                        self.waiting_screen(ui, avail);
+                    }
+                    return;
+                };
+                let s = (avail.width() / vw).min(avail.height() / vh);
+                let rect = Rect::from_center_size(avail.center(), Vec2::new(vw * s, vh * s));
+                self.video_rect = Some(rect);
+
+                // Rotate on the GPU: each corner of the on-screen rect samples the native pixel
+                // the touch mapping would hit there.
+                let mut mesh = Mesh::with_texture(tex.id());
+                let corners = [
+                    rect.left_top(),
+                    rect.right_top(),
+                    rect.right_bottom(),
+                    rect.left_bottom(),
+                ];
+                let uvs = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
+                for (pos, (u, v)) in corners.into_iter().zip(uvs) {
+                    let (x, y) = self.orientation.view_to_native(ViewPoint::new(u, v));
+                    mesh.vertices.push(egui::epaint::Vertex {
+                        pos,
+                        uv: Pos2::new(x, y),
+                        color: Color32::WHITE,
+                    });
+                }
+                mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+                ui.painter().add(egui::Shape::mesh(mesh));
+
                 if let Some(ed) = self.editor.as_mut() {
-                    // No picture yet: edit on an empty landscape frame of the phone's shape.
-                    let (vw, vh) = (2622.0, 1206.0);
-                    let s = (avail.width() / vw).min(avail.height() / vh);
-                    let rect = Rect::from_center_size(avail.center(), Vec2::new(vw * s, vh * s));
-                    ui.painter().rect_filled(rect, CornerRadius::same(crate::R_CARD), crate::RAISED);
-                    ui.painter().text(rect.center(), Align2::CENTER_CENTER, "Chưa có hình thiết bị - vẫn sửa phím được", FontId::proportional(16.0), Color32::from_gray(120));
-                    self.video_rect = Some(rect);
                     ed.picture_input(ui, rect);
                     ed.draw(ui.painter(), rect);
-                } else {
-                    self.video_rect = None;
-                    self.waiting_screen(ui, avail);
+                } else if self.settings.overlay && self.game_mode {
+                    self.draw_markers(ui.painter(), rect);
                 }
-                return;
-            };
-            let s = (avail.width() / vw).min(avail.height() / vh);
-            let rect = Rect::from_center_size(avail.center(), Vec2::new(vw * s, vh * s));
-            self.video_rect = Some(rect);
-
-            // Rotate on the GPU: each corner of the on-screen rect samples the native pixel
-            // the touch mapping would hit there.
-            let mut mesh = Mesh::with_texture(tex.id());
-            let corners = [rect.left_top(), rect.right_top(), rect.right_bottom(), rect.left_bottom()];
-            let uvs = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
-            for (pos, (u, v)) in corners.into_iter().zip(uvs) {
-                let (x, y) = self.orientation.view_to_native(ViewPoint::new(u, v));
-                mesh.vertices.push(egui::epaint::Vertex { pos, uv: Pos2::new(x, y), color: Color32::WHITE });
-            }
-            mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
-            ui.painter().add(egui::Shape::mesh(mesh));
-
-            if let Some(ed) = self.editor.as_mut() {
-                ed.picture_input(ui, rect);
-                ed.draw(ui.painter(), rect);
-            } else if self.settings.overlay && self.game_mode {
-                self.draw_markers(ui.painter(), rect);
-            }
-            if self.game_mode {
-                let toggle = mv_keymap::short_label(self.engine.toggle_key());
-                let text = format!("Chế độ game: {toggle} hoặc Esc để thả chuột");
-                let galley = ui.painter().layout_no_wrap(text, FontId::proportional(14.0), Color32::WHITE);
-                let r = Rect::from_center_size(Pos2::new(rect.center().x, rect.top() + 18.0), galley.size() + Vec2::new(18.0, 8.0));
-                ui.painter().rect_filled(r, CornerRadius::same(crate::R_SMALL), Color32::from_black_alpha(170));
-                ui.painter().galley(r.center() - galley.size() / 2.0, galley, Color32::WHITE);
-            }
-        });
+                if self.game_mode {
+                    let toggle = mv_keymap::short_label(self.engine.toggle_key());
+                    let text = format!(
+                        "{} {toggle} {}",
+                        tr(self.settings.language, "Game mode:", "Chế độ game:"),
+                        tr(
+                            self.settings.language,
+                            "or Esc to release mouse",
+                            "hoặc Esc để thả chuột"
+                        )
+                    );
+                    let galley = ui.painter().layout_no_wrap(
+                        text,
+                        FontId::proportional(14.0),
+                        Color32::WHITE,
+                    );
+                    let r = Rect::from_center_size(
+                        Pos2::new(rect.center().x, rect.top() + 18.0),
+                        galley.size() + Vec2::new(18.0, 8.0),
+                    );
+                    ui.painter().rect_filled(
+                        r,
+                        CornerRadius::same(crate::R_SMALL),
+                        Color32::from_black_alpha(170),
+                    );
+                    ui.painter()
+                        .galley(r.center() - galley.size() / 2.0, galley, Color32::WHITE);
+                }
+            });
     }
 
     fn waiting_screen(&self, ui: &mut egui::Ui, avail: Rect) {
@@ -867,23 +1139,68 @@ impl MirrovexApp {
                 ui.add_space(8.0);
                 ui.label(RichText::new(&self.status).size(18.0));
                 ui.add_space(16.0);
-                ui.label(RichText::new("Cần có:").strong());
+                ui.label(
+                    RichText::new(tr(self.settings.language, "You need:", "Cần có:")).strong(),
+                );
                 let requirements = if self.device_running == DeviceKind::Android {
-                    ["Cáp USB vào máy tính", "Mở khoá điện thoại và bật Gỡ lỗi USB"]
+                    [
+                        tr(
+                            self.settings.language,
+                            "USB cable to the computer",
+                            "Cáp USB vào máy tính",
+                        ),
+                        tr(
+                            self.settings.language,
+                            "Unlock phone and enable USB debugging",
+                            "Mở khoá điện thoại và bật Gỡ lỗi USB",
+                        ),
+                    ]
                 } else {
-                    ["Cắm cáp USB vào máy tính", "Mở khoá iPhone và bấm Tin cậy"]
+                    [
+                        tr(
+                            self.settings.language,
+                            "Connect a USB cable to the computer",
+                            "Cắm cáp USB vào máy tính",
+                        ),
+                        tr(
+                            self.settings.language,
+                            "Unlock iPhone and tap Trust",
+                            "Mở khoá iPhone và bấm Tin cậy",
+                        ),
+                    ]
                 };
                 for line in requirements {
                     ui.label(line);
                 }
-                if cfg!(windows) && self.device_running == DeviceKind::Iphone && self.status.contains("driver USB iPhone") {
+                if cfg!(windows)
+                    && self.device_running == DeviceKind::Iphone
+                    && (self.status.contains("driver USB iPhone")
+                        || self.status.contains("iPhone USB driver"))
+                {
                     ui.add_space(10.0);
-                    if ui.button("Cài driver USB iPhone").clicked() {
+                    if ui
+                        .button(tr(
+                            self.settings.language,
+                            "Install iPhone USB driver",
+                            "Cài driver USB iPhone",
+                        ))
+                        .clicked()
+                    {
                         spawn_winget_install(&["--id", "9NP83LWLPZ9K", "--source", "msstore"]);
                     }
-                } else if cfg!(windows) && self.device_running == DeviceKind::Android && self.status.contains("cài ADB") {
+                } else if cfg!(windows)
+                    && self.device_running == DeviceKind::Android
+                    && (self.status.contains("cài ADB") || self.status.contains("Install ADB"))
+                {
                     ui.add_space(10.0);
-                    if ui.button("Cài ADB (Android)").clicked() {
+                    if ui
+                        .button(tr(
+                            self.settings.language,
+                            "Install ADB (Android)",
+                            "Cài ADB (Android)",
+                        ))
+                        .clicked()
+                    {
                         spawn_winget_install(&["--id", "Google.PlatformTools"]);
                     }
                 }
@@ -894,11 +1211,20 @@ impl MirrovexApp {
     fn draw_markers(&self, painter: &egui::Painter, rect: Rect) {
         let scale = rect.width();
         for m in self.engine.markers() {
-            let c = Pos2::new(rect.min.x + m.pos[0] * rect.width(), rect.min.y + m.pos[1] * rect.height());
+            let c = Pos2::new(
+                rect.min.x + m.pos[0] * rect.width(),
+                rect.min.y + m.pos[1] * rect.height(),
+            );
             let (fg, bg) = if m.active {
-                (crate::GOOD, Color32::from_rgba_unmultiplied(48, 209, 88, 60))
+                (
+                    crate::GOOD,
+                    Color32::from_rgba_unmultiplied(48, 209, 88, 60),
+                )
             } else {
-                (Color32::from_rgba_unmultiplied(255, 255, 255, 220), Color32::from_black_alpha(140))
+                (
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 220),
+                    Color32::from_black_alpha(140),
+                )
             };
             if m.radius > 0.0 {
                 let r = m.radius * scale;
@@ -906,7 +1232,11 @@ impl MirrovexApp {
                 painter.circle_stroke(c, r, Stroke::new(1.5_f32, fg));
                 let g = painter.layout_no_wrap(m.label.clone(), FontId::monospace(12.0), fg);
                 let at = Pos2::new(c.x, c.y + r + 12.0);
-                painter.rect_filled(Rect::from_center_size(at, g.size() + Vec2::new(10.0, 4.0)), CornerRadius::same(6), bg);
+                painter.rect_filled(
+                    Rect::from_center_size(at, g.size() + Vec2::new(10.0, 4.0)),
+                    CornerRadius::same(6),
+                    bg,
+                );
                 painter.galley(at - g.size() / 2.0, g, fg);
             } else {
                 let g = painter.layout_no_wrap(m.label.clone(), FontId::monospace(12.0), fg);
@@ -927,55 +1257,109 @@ fn spawn_winget_install(pkg_args: &[&str]) {
 }
 
 /// Device-layer status lines (English, technical) to what the player should do.
-fn translate_status(s: &str) -> String {
+fn translate_status(s: &str, language: Language) -> String {
     let l = s.to_lowercase();
     if l.contains("cannot start adb") {
         if cfg!(windows) {
-            "Cần cài ADB để kết nối Android (chỉ cài 1 lần)".into()
+            tr(
+                language,
+                "Install ADB to connect Android (one-time setup)",
+                "Cần cài ADB để kết nối Android (chỉ cài 1 lần)",
+            )
+            .into()
         } else {
-            "Chưa tìm thấy adb - cài Android Platform Tools".into()
+            tr(
+                language,
+                "ADB not found - install Android Platform Tools",
+                "Chưa tìm thấy adb - cài Android Platform Tools",
+            )
+            .into()
         }
     } else if l.contains("unauthorized") {
-        "Chưa cấp quyền trên điện thoại - mở khoá máy và bấm Cho phép gỡ lỗi USB".into()
+        tr(
+            language,
+            "Unlock phone and allow USB debugging",
+            "Chưa cấp quyền trên điện thoại - mở khoá máy và bấm Cho phép gỡ lỗi USB",
+        )
+        .into()
     } else if l.contains("no authorized android device") {
-        "Chưa thấy Android - mở khoá máy và bật Gỡ lỗi USB".into()
+        tr(
+            language,
+            "No Android device - unlock it and enable USB debugging",
+            "Chưa thấy Android - mở khoá máy và bật Gỡ lỗi USB",
+        )
+        .into()
     } else if l.contains("multiple android devices") {
-        "Có nhiều điện thoại Android qua USB - chỉ giữ một thiết bị".into()
+        tr(
+            language,
+            "Multiple Android devices over USB - connect only one",
+            "Có nhiều điện thoại Android qua USB - chỉ giữ một thiết bị",
+        )
+        .into()
     } else if l.contains("android screen stream ended") {
-        "Luồng màn hình đã dừng".into()
+        tr(language, "Screen stream ended", "Luồng màn hình đã dừng").into()
     } else if l.contains("looking for iphone") || l.contains("looking for android") {
-        "Đang tìm điện thoại...".into()
+        tr(language, "Looking for phone...", "Đang tìm điện thoại...").into()
     } else if l.contains("opening coredevice")
         || l.contains("starting screen stream")
         || l.contains("starting android screen stream")
         || l.contains("downloading developer disk image")
         || l.contains("developer disk image mounted")
     {
-        "Đang kết nối...".into()
+        tr(language, "Connecting...", "Đang kết nối...").into()
     } else if l.contains("mounting developer disk image") {
         if let (Some(a), Some(b)) = (s.find('('), s.find(')'))
             && a < b
         {
-            format!("Đang kết nối ({})...", &s[a + 1..b])
+            format!(
+                "{} ({})...",
+                tr(language, "Connecting", "Đang kết nối"),
+                &s[a + 1..b]
+            )
         } else {
-            "Đang kết nối...".into()
+            tr(language, "Connecting...", "Đang kết nối...").into()
         }
     } else if l.contains("cannot reach usbmuxd") {
         if cfg!(windows) {
-            "Cần cài driver USB iPhone (chỉ cài 1 lần)".into()
+            tr(
+                language,
+                "Install iPhone USB driver (one-time setup)",
+                "Cần cài driver USB iPhone (chỉ cài 1 lần)",
+            )
+            .into()
         } else {
-            "Không kết nối được dịch vụ USB của macOS".into()
+            tr(
+                language,
+                "Cannot connect to the macOS USB service",
+                "Không kết nối được dịch vụ USB của macOS",
+            )
+            .into()
         }
     } else if l.contains("no iphone on usb") {
-        "Cắm cáp USB, mở khoá iPhone và bấm Tin cậy".into()
+        tr(
+            language,
+            "Connect USB, unlock iPhone and tap Trust",
+            "Cắm cáp USB, mở khoá iPhone và bấm Tin cậy",
+        )
+        .into()
     } else if l.contains("coredevice proxy failed")
         || l.contains("no displayservice")
         || l.contains("ddi download failed")
         || l.contains("ddi mount failed")
     {
-        "Chưa kết nối được iPhone - mở khoá máy, kiểm tra cáp và mạng".into()
+        tr(
+            language,
+            "Cannot connect to iPhone - unlock it and check cable and network",
+            "Chưa kết nối được iPhone - mở khoá máy, kiểm tra cáp và mạng",
+        )
+        .into()
     } else if l.contains("no video for") {
-        "Mất hình - kiểm tra iPhone có bị khoá hoặc lỏng cáp không".into()
+        tr(
+            language,
+            "No video - check whether iPhone is locked or the cable is loose",
+            "Mất hình - kiểm tra iPhone có bị khoá hoặc lỏng cáp không",
+        )
+        .into()
     } else {
         s.to_string()
     }
@@ -1022,41 +1406,67 @@ impl eframe::App for MirrovexApp {
         let mut pending_dy = 0.0_f64;
         let last_sent = &mut self.last_sent;
         let flush_now = |touches: &mut TouchState, ls: &mut Instant| {
+            let sent_at = Instant::now();
             if let Some(tx) = touch_tx.as_ref()
                 && ready
                 && (touches.is_urgent()
-                    || (touches.is_dirty() && now.saturating_duration_since(*ls) >= MOVE_MIN_INTERVAL))
+                    || (touches.is_dirty()
+                        && sent_at.saturating_duration_since(*ls) >= MOVE_MIN_INTERVAL))
             {
                 let _ = tx.send(touches.frame());
-                *ls = now;
+                *ls = sent_at;
             }
         };
         flush_now(&mut self.touches, last_sent);
-        let flush_pending_mouse =
-            |dx: &mut f64, dy: &mut f64, engine: &mut Engine, touches: &mut TouchState, ls: &mut Instant| {
-                if (*dx != 0.0 || *dy != 0.0) && ready {
-                    engine.mouse_delta(*dx, *dy, now, touches);
-                    flush_now(touches, ls);
-                }
-                *dx = 0.0;
-                *dy = 0.0;
-            };
+        let flush_pending_mouse = |dx: &mut f64,
+                                   dy: &mut f64,
+                                   engine: &mut Engine,
+                                   touches: &mut TouchState,
+                                   ls: &mut Instant| {
+            if (*dx != 0.0 || *dy != 0.0) && ready {
+                engine.mouse_delta(*dx, *dy, now, touches);
+                flush_now(touches, ls);
+            }
+            *dx = 0.0;
+            *dy = 0.0;
+        };
         raw.events.retain(|ev| match ev {
-            Event::Key { key, physical_key, pressed, repeat, .. } => {
+            Event::Key {
+                key,
+                physical_key,
+                pressed,
+                repeat,
+                ..
+            } => {
                 if !*repeat {
-                    flush_pending_mouse(&mut pending_dx, &mut pending_dy, &mut self.engine, &mut self.touches, last_sent);
+                    flush_pending_mouse(
+                        &mut pending_dx,
+                        &mut pending_dy,
+                        &mut self.engine,
+                        &mut self.touches,
+                        last_sent,
+                    );
                     let name = key_name(physical_key.unwrap_or(*key));
                     if *pressed && (name == toggle || *key == Key::Escape) {
                         leave = true;
                     } else if !leave && ready {
                         self.engine.key(&name, *pressed, now, &mut self.touches);
+                        self.engine.tick(now, &mut self.touches);
                         flush_now(&mut self.touches, last_sent);
                     }
                 }
                 false
             }
-            Event::PointerButton { button, pressed, .. } => {
-                flush_pending_mouse(&mut pending_dx, &mut pending_dy, &mut self.engine, &mut self.touches, last_sent);
+            Event::PointerButton {
+                button, pressed, ..
+            } => {
+                flush_pending_mouse(
+                    &mut pending_dx,
+                    &mut pending_dy,
+                    &mut self.engine,
+                    &mut self.touches,
+                    last_sent,
+                );
                 let name = match button {
                     egui::PointerButton::Primary => Some("MouseLeft"),
                     egui::PointerButton::Secondary => Some("MouseRight"),
@@ -1067,6 +1477,7 @@ impl eframe::App for MirrovexApp {
                     && ready
                 {
                     self.engine.key(n, *pressed, now, &mut self.touches);
+                    self.engine.tick(now, &mut self.touches);
                     flush_now(&mut self.touches, last_sent);
                 }
                 false
@@ -1082,10 +1493,22 @@ impl eframe::App for MirrovexApp {
                 leave = true;
                 true
             }
-            Event::Text(_) | Event::Ime(_) | Event::PointerMoved(_) | Event::MouseWheel { .. } | Event::Copy | Event::Cut | Event::Paste(_) => false,
+            Event::Text(_)
+            | Event::Ime(_)
+            | Event::PointerMoved(_)
+            | Event::MouseWheel { .. }
+            | Event::Copy
+            | Event::Cut
+            | Event::Paste(_) => false,
             _ => true,
         });
-        flush_pending_mouse(&mut pending_dx, &mut pending_dy, &mut self.engine, &mut self.touches, last_sent);
+        flush_pending_mouse(
+            &mut pending_dx,
+            &mut pending_dy,
+            &mut self.engine,
+            &mut self.touches,
+            last_sent,
+        );
         if leave {
             self.set_game_mode(ctx, false);
         }
@@ -1110,7 +1533,8 @@ impl eframe::App for MirrovexApp {
         self.editor_panel(ctx);
         self.picture(ctx);
         if self.game_mode {
-            ctx.request_repaint_after(Duration::from_millis(4));
+            let tick_ms = if self.engine.needs_fast_tick() { 4 } else { 16 };
+            ctx.request_repaint_after(Duration::from_millis(tick_ms));
         } else {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
@@ -1136,22 +1560,78 @@ mod tests {
 
     #[test]
     fn old_settings_lose_the_wrong_inverted_default() {
-        let old: Settings = serde_json::from_str(r#"{"camera_scale":0.8,"invert_x":true,"invert_y":true}"#).unwrap();
+        let old: Settings =
+            serde_json::from_str(r#"{"camera_scale":0.8,"invert_x":true,"invert_y":true}"#)
+                .unwrap();
         let s = old.migrate();
         assert!(!s.invert_x && !s.invert_y);
         assert_eq!(s.camera_scale, 0.8);
         let new: Settings = serde_json::from_str(r#"{"version":2,"invert_y":true}"#).unwrap();
-        assert!(new.migrate().invert_y, "a choice made after the fix is kept");
+        assert!(
+            new.migrate().invert_y,
+            "a choice made after the fix is kept"
+        );
+    }
+
+    #[test]
+    fn existing_users_keep_vietnamese_and_new_users_get_english() {
+        let old: Settings = serde_json::from_str(r#"{"version":3}"#).unwrap();
+        assert_eq!(old.migrate().language, Language::Vietnamese);
+        assert_eq!(Settings::default().language, Language::English);
+        let saved: Settings =
+            serde_json::from_str(r#"{"version":4,"language":"Vietnamese"}"#).unwrap();
+        assert_eq!(saved.migrate().language, Language::Vietnamese);
+        assert_eq!(
+            translate_status("looking for iphone", Language::English),
+            "Looking for phone..."
+        );
+        assert_eq!(
+            translate_status("looking for iphone", Language::Vietnamese),
+            "Đang tìm điện thoại..."
+        );
+    }
+
+    #[test]
+    fn device_status_can_be_rendered_after_language_change() {
+        let status = StatusSource::Retrying("no iphone on usb".into());
+        assert_eq!(
+            status.text(Language::English),
+            "Connect USB, unlock iPhone and tap Trust: retrying..."
+        );
+        assert_eq!(
+            status.text(Language::Vietnamese),
+            "Cắm cáp USB, mở khoá iPhone và bấm Tin cậy: đang thử lại…"
+        );
+        let ready = StatusSource::Connected {
+            kind: DeviceKind::Iphone,
+            udid: "123456789".into(),
+        };
+        assert_eq!(
+            ready.text(Language::English),
+            "Connected to iPhone 12345678"
+        );
+        assert_eq!(
+            ready.text(Language::Vietnamese),
+            "Đã kết nối iPhone 12345678"
+        );
     }
 
     #[test]
     fn gpu_rotation_uvs_match_touch_mapping() {
         // The mesh samples uv = view_to_native(corner); a tap at that corner must hit the same
         // native point - this is the same function, so check the corners land on corners.
-        for o in [Orientation::Portrait, Orientation::Ccw90, Orientation::Cw90, Orientation::Rot180] {
+        for o in [
+            Orientation::Portrait,
+            Orientation::Ccw90,
+            Orientation::Cw90,
+            Orientation::Rot180,
+        ] {
             for (u, v) in [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)] {
                 let (x, y) = o.view_to_native(ViewPoint::new(u, v));
-                assert!((x == 0.0_f32 || x == 1.0) && (y == 0.0_f32 || y == 1.0), "{o:?}");
+                assert!(
+                    (x == 0.0_f32 || x == 1.0) && (y == 0.0_f32 || y == 1.0),
+                    "{o:?}"
+                );
             }
         }
     }

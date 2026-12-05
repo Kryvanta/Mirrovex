@@ -32,7 +32,12 @@ fn adb_path() -> PathBuf {
                 } else {
                     PathBuf::from(dir)
                 };
-                candidates.push(p.join("Android").join("Sdk").join("platform-tools").join(bin));
+                candidates.push(
+                    p.join("Android")
+                        .join("Sdk")
+                        .join("platform-tools")
+                        .join(bin),
+                );
             }
         }
         candidates.push(PathBuf::from(r"C:\platform-tools\adb.exe"));
@@ -98,9 +103,7 @@ fn is_usb_serial(serial: &str) -> bool {
 fn parsed_usb_entries(list: &str) -> impl Iterator<Item = (&str, &str)> {
     list.lines().filter_map(|line| {
         let trimmed = line.trim();
-        if trimmed.is_empty()
-            || trimmed.starts_with("List of devices")
-            || trimmed.starts_with('*')
+        if trimmed.is_empty() || trimmed.starts_with("List of devices") || trimmed.starts_with('*')
         {
             return None;
         }
