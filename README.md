@@ -1,14 +1,26 @@
 # Mirrovex
 
-**Mirror and control an iPhone or Android phone from Windows or macOS.** Connect by USB and select the device type in Settings. iPhone supports multi-touch game controls; Android currently supports mirroring and one-finger mouse input through ADB.
+[![Windows / macOS USB Mirror](https://img.shields.io/badge/Windows%20%2F%20macOS-USB%20Mirror-F97316?style=flat-square)](#install)
+[![Release](https://img.shields.io/github/v/release/Kryvanta/Mirrovex?style=flat-square)](https://github.com/Kryvanta/Mirrovex/releases)
+[![License](https://img.shields.io/badge/License-AGPL--3.0-8B5CF6?style=flat-square)](LICENSE)
 
-[Tiếng Việt](README.vi.md) · Developed by **Kryvanta** · See also [iDesk](https://github.com/Kryvanta/iDesk) for desktop mode on iPhone and iPad, and [Olyvexis](https://github.com/Kryvanta/Olyvexis) for Android.
+**Mirror and control an iPhone or Android phone from Windows or macOS.** Connect by USB and choose the device type in Settings. iPhone supports multi-touch game controls; Android currently supports mirroring and one-finger mouse input through ADB.
 
-> **Experimental.** Mirrovex needs **iOS 27+** with Developer Mode on. It uses the screen and touch services iOS 27 provides over USB, so nothing is installed on the iPhone and no jailbreak is needed. Tested with an iPhone 16 Pro on macOS; Windows builds are still being tested.
+[Tiếng Việt](README.vi.md) - Developed by [Kryvanta](https://github.com/Kryvanta) - See also: [iDesk](https://github.com/Kryvanta/iDesk), [Olyvexis](https://github.com/Kryvanta/Olyvexis), [Trilith](https://github.com/Kryvanta/Trilith)
+
+> **Experimental.** Mirrovex needs **iOS 27+** with Developer Mode on for iPhone mirroring. It uses the screen and touch services iOS 27 provides over USB, so nothing is installed on the iPhone and no jailbreak is needed. Tested with an iPhone 16 Pro on macOS; Windows builds are still being tested.
 
 | Key mapping editor | USB mirroring |
 | --- | --- |
 | ![Mirrovex key mapping editor over live game](docs/screenshots/key-editor.jpg) | ![Mirrovex 60 fps iPhone USB mirroring](docs/screenshots/gameplay.jpg) |
+
+## Features
+
+- **Mirroring**: HEVC stream at up to 60 fps, hardware-decoded (VideoToolbox / D3D11VA), Fast / Low / Medium / Native quality presets, follows the iPhone's rotation. Fast favors speed; Low and Medium use a sharper downscaling filter.
+- **Touch**: click, drag and swipe on the picture; up to 5 touches at once; real Home button.
+- **Game mode**: locks the mouse to the window. The mouse turns the camera, `WASD` drives the joystick, and keys and mouse buttons press on-screen buttons.
+- **Key mapping editor**: click an empty spot to add a button and press its key, drag to move, set joystick and camera areas. Profiles are plain JSON.
+- **Macros**: in the key mapping editor, choose **+ Macro**, bind a key, then add up to 32 taps. Each step has X/Y coordinates and a delay after the previous tap is released (ms). A macro runs once per key press.
 
 ## Quick start (iPhone)
 
@@ -17,40 +29,14 @@
 3. Keep internet on for the first launch so Mirrovex can fetch and sign Apple's Developer Disk Image (DDI). On Windows, install **Apple Devices** (or iTunes) for the USB driver.
 4. Press `` ` `` to toggle **Game mode**, or click **Edit keys** to customize buttons, joystick, camera, and macros.
 
-## Features
-
-- **Mirroring**: HEVC stream at up to 60 fps, hardware-decoded (VideoToolbox / D3D11VA), Fast / Low / Medium / Native quality, follows the iPhone's rotation. Fast favors speed; Low and Medium use a sharper downscaling filter.
-- **Touch**: click, drag and swipe on the picture; up to 5 touches at once; real Home button.
-- **Game mode**: locks the mouse to the window. The mouse turns the camera, WASD drives the joystick, keys and mouse buttons press on-screen buttons.
-- **Key mapping editor**: click an empty spot to add a button and press its key, drag to move, set joystick and camera areas. Profiles are plain JSON.
-- **Macros**: in the key mapping editor, choose **+ Macro**, bind a key, then add up to 32 taps. Each step has X/Y coordinates and a delay after the previous tap is released (ms). A macro runs once per key press.
-
 ## Requirements
 
-| | You need |
+| Platform | You need |
 | --- | --- |
-| iPhone | iOS 27+, **Developer Mode** on, trust this computer, internet on first run to fetch & sign the Developer Disk Image (cached in `%APPDATA%\Mirrovex\ddi` on Windows or `~/Library/Application Support/Mirrovex/ddi` on macOS; no Mac or Xcode required) |
-| Android | USB debugging enabled and authorized, Android Platform Tools (`adb`) on PATH |
+| iPhone | iOS 27+, **Developer Mode** on, trust this computer, internet on first run to fetch and sign the Developer Disk Image (cached in `%APPDATA%\Mirrovex\ddi` on Windows or `~/Library/Application Support/Mirrovex/ddi` on macOS; no Mac or Xcode required) |
+| Android | USB debugging enabled and authorized, Android Platform Tools (`adb`) on `PATH` |
 | macOS | macOS 14+ (`Mirrovex.app` bundles `ffmpeg`; building from source uses `/opt/homebrew/bin/ffmpeg` via `brew install ffmpeg`) |
 | Windows | Windows 10/11, the **Apple Devices** app (or iTunes) for the USB driver (`ffmpeg.exe` is bundled in release zips) |
-
-## Build and run
-
-Needs stable Rust (edition 2024).
-
-```bash
-git clone https://github.com/Kryvanta/Mirrovex.git && cd Mirrovex
-cargo run --release -p mirrovex
-```
-
-Packages:
-
-```bash
-scripts/bundle-macos.sh       # writes target/Mirrovex.app
-scripts/package-windows.sh    # cross-build from a Mac to target/dist/Mirrovex-<version>-windows-x64.zip
-```
-
-The Windows cross-build needs `rustup target add x86_64-pc-windows-gnu` and `brew install mingw-w64`.
 
 ## Controls
 
@@ -73,6 +59,26 @@ Free Fire default (HUD of an iPhone 16 Pro): `WASD` move, `Alt` walk, mouse aim,
 
 Saved profiles live in `%APPDATA%\Mirrovex\profiles` (Windows) or `~/Library/Application Support/Mirrovex/profiles` (macOS).
 
+## Install
+
+Download `Mirrovex-<version>-macos.zip` or `Mirrovex-<version>-windows-x64.zip` from [Releases](https://github.com/Kryvanta/Mirrovex/releases).
+
+To build and run from source (needs stable Rust, edition 2024):
+
+```bash
+git clone https://github.com/Kryvanta/Mirrovex.git && cd Mirrovex
+cargo run --release -p mirrovex
+```
+
+Packages:
+
+```bash
+scripts/bundle-macos.sh       # writes target/Mirrovex.app
+scripts/package-windows.sh    # cross-build from a Mac to target/dist/Mirrovex-<version>-windows-x64.zip
+```
+
+The Windows cross-build needs `rustup target add x86_64-pc-windows-gnu` and `brew install mingw-w64`.
+
 ## Development
 
 | Path | Role |
@@ -85,7 +91,9 @@ Saved profiles live in `%APPDATA%\Mirrovex\profiles` (Windows) or `~/Library/App
 | `profiles/` | Bundled game profiles |
 
 ```bash
-cargo test --workspace
+cargo fmt --all --check && cargo clippy --workspace --all-targets && cargo test --workspace
 ```
 
-[AGPL-3.0](LICENSE) · © Kryvanta · Mirrovex is not affiliated with Apple or any game developer.
+- Push a `v*` tag (for example `v0.2.3`) to build and publish macOS and Windows release zips via GitHub Actions.
+
+[AGPL-3.0](LICENSE) - Kryvanta - Mirrovex is not affiliated with Apple or any game developer.

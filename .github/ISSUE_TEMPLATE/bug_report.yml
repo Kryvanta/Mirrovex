@@ -1,0 +1,39 @@
+name: Bug report
+description: Something does not work, mirroring fails, or controls misbehave in Mirrovex.
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What you did, what you expected, what you saw.
+    validations:
+      required: true
+  - type: input
+    id: host
+    attributes:
+      label: Host OS and Mirrovex version
+      placeholder: "macOS 15.2 / Windows 11, Mirrovex 0.2.3"
+    validations:
+      required: true
+  - type: input
+    id: device
+    attributes:
+      label: Phone model and OS version
+      placeholder: "iPhone 16 Pro (iOS 27) / Galaxy Z Flip5 (Android 15)"
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Device mode
+      options:
+        - iPhone (USB)
+        - Android (ADB)
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Error message or logs (if any)
+      render: text
