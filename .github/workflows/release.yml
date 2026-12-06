@@ -84,6 +84,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
@@ -94,7 +96,26 @@ jobs:
           TAG: ${{ needs.version.outputs.tag }}
           VERSION: ${{ needs.version.outputs.version }}
         run: |
-          cat > notes.md <<EOF
+          if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+            END_REF="$TAG"
+          else
+            END_REF="HEAD"
+          fi
+          PREV_TAG=$(git tag --merged "$END_REF" --sort=-v:refname | grep -E '^v[0-9]' | grep -Fxv "$TAG" | head -n 1 || true)
+          if [ -n "$PREV_TAG" ]; then
+            RANGE="$PREV_TAG..$END_REF"
+            COMPARE_URL="https://github.com/${{ github.repository }}/compare/$PREV_TAG...$TAG"
+          else
+            RANGE="$END_REF"
+            COMPARE_URL="https://github.com/${{ github.repository }}/commits/$TAG"
+          fi
+          CHANGES=$(git log --no-merges --reverse --format='- %s' "$RANGE" | grep -Ev '^- (build: bump |iDesk [0-9]+\.[0-9]+\.[0-9]+$)' || true)
+          if [ -z "$CHANGES" ]; then
+            CHANGES=$(git log --no-merges --reverse --format='- %s' "$RANGE")
+          fi
+          {
+            printf '%s\n' "## What's Changed" "" "$CHANGES" ""
+            cat <<EOF
           ## Install
 
           - **macOS (14+)**: download **Mirrovex-$VERSION-macos.zip**, unpack \`Mirrovex.app\`, and open it (\`ffmpeg\` is bundled).
@@ -104,10 +125,13 @@ jobs:
 
           - **macOS (14+)**: tải **Mirrovex-$VERSION-macos.zip**, giải nén \`Mirrovex.app\` và mở app (đã tích hợp sẵn \`ffmpeg\`).
           - **Windows (10/11 x64)**: tải **Mirrovex-$VERSION-windows-x64.zip**, cài **Apple Devices** (hoặc iTunes) để có driver USB, rồi chạy \`mirrovex.exe\` (đã tích hợp sẵn \`ffmpeg.exe\`).
+
+          **Full Changelog**: $COMPARE_URL
           EOF
+          } > notes.md
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" artifacts/*.zip --clobber
           else
             gh release create "$TAG" artifacts/*.zip --title "Mirrovex $VERSION" \
-              --notes-file notes.md --generate-notes --target "$GITHUB_SHA"
+              --notes-file notes.md --target "$GITHUB_SHA"
           fi
