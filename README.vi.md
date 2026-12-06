@@ -55,7 +55,7 @@ Nếu chưa có hình, mở khóa điện thoại và kiểm tra cáp USB. Trên
 | `R` | Xoay hình |
 | `H` | Home |
 
-Mặc định cho Free Fire (HUD của iPhone 16 Pro): `WASD` di chuyển, `Alt` đi bộ, chuột ngắm, chuột trái bắn, chuột phải ngắm scope, `Space` nhảy, `C` ngồi, `R` nạp đạn, `Q` / `E` / `Z` / `2` / `5` / `Tab` các nút khác. Đổi bất kỳ phím nào bằng **Sửa phím**.
+Mặc định cho Free Fire (HUD của iPhone 16 Pro): `WASD` di chuyển, `Alt` đi bộ, chuột ngắm, chuột trái bắn, chuột phải ngắm scope, `Space` nhảy, `C` ngồi, `R` nạp đạn, `Q` / `E` / `Z` / `2` / `5` / `Tab` các nút khác. App cũng kèm sẵn preset cho **PUBG Mobile** và **Call of Duty: Mobile**, và bạn có thể chỉnh bất kỳ phím nào bằng **Sửa phím**.
 
 Profile đã lưu nằm ở `%APPDATA%\Mirrovex\profiles` (Windows) hoặc `~/Library/Application Support/Mirrovex/profiles` (macOS).
 

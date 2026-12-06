@@ -1,0 +1,19 @@
+{
+  "name": "Call of Duty: Mobile (default HUD)",
+  "game": "com.activision.callofduty.shooter",
+  "toggle_key": "Backquote",
+  "controls": [
+    {"type": "joystick", "up": "W", "left": "A", "down": "S", "right": "D", "center": [0.17, 0.73], "radius": 0.075, "walk_key": "AltLeft"},
+    {"type": "camera", "anchor": [0.64, 0.48], "region": [0.34, 0.1, 0.96, 0.92], "sensitivity": [0.00042, 0.00042]},
+    {"type": "hold", "key": "MouseLeft", "pos": [0.83, 0.72]},
+    {"type": "tap", "key": "MouseRight", "pos": [0.92, 0.56]},
+    {"type": "tap", "key": "Space", "pos": [0.935, 0.735]},
+    {"type": "tap", "key": "C", "pos": [0.895, 0.895]},
+    {"type": "tap", "key": "R", "pos": [0.755, 0.895]},
+    {"type": "tap", "key": "Q", "pos": [0.685, 0.9]},
+    {"type": "tap", "key": "E", "pos": [0.615, 0.9]},
+    {"type": "tap", "key": "F", "pos": [0.62, 0.65]},
+    {"type": "tap", "key": "1", "pos": [0.44, 0.91]},
+    {"type": "tap", "key": "2", "pos": [0.545, 0.91]}
+  ]
+}

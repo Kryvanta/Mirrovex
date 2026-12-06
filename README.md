@@ -55,7 +55,7 @@ If no picture appears, unlock the phone and check the USB cable. On iPhone, tap 
 | `R` | Rotate the picture |
 | `H` | Home |
 
-Free Fire default (HUD of an iPhone 16 Pro): `WASD` move, `Alt` walk, mouse aim, left click fire, right click scope, `Space` jump, `C` crouch, `R` reload, `Q` / `E` / `Z` / `2` / `5` / `Tab` other buttons. Change any of them with **Edit keys**.
+Free Fire default (HUD of an iPhone 16 Pro): `WASD` move, `Alt` walk, mouse aim, left click fire, right click scope, `Space` jump, `C` crouch, `R` reload, `Q` / `E` / `Z` / `2` / `5` / `Tab` other buttons. Bundled presets also include **PUBG Mobile** and **Call of Duty: Mobile**, and you can customize any profile with **Edit keys**.
 
 Saved profiles live in `%APPDATA%\Mirrovex\profiles` (Windows) or `~/Library/Application Support/Mirrovex/profiles` (macOS).
 

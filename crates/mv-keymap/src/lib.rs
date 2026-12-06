@@ -1232,7 +1232,18 @@ mod tests {
 
     #[test]
     fn bundled_profiles_are_valid() {
-        Profile::from_json(include_str!("../../../profiles/freefire.json"))
-            .unwrap_or_else(|e| panic!("freefire: {e}"));
+        for (name, raw) in [
+            ("freefire", include_str!("../../../profiles/freefire.json")),
+            (
+                "pubg_mobile",
+                include_str!("../../../profiles/pubg_mobile.json"),
+            ),
+            (
+                "cod_mobile",
+                include_str!("../../../profiles/cod_mobile.json"),
+            ),
+        ] {
+            Profile::from_json(raw).unwrap_or_else(|e| panic!("{name}: {e}"));
+        }
     }
 }

@@ -23,7 +23,9 @@ use crate::{decoder, editor, logbuf};
 const HOLD_RESEND: Duration = Duration::from_millis(16);
 /// Cap move-only HID updates without adding a full UI frame of mouse latency.
 const MOVE_MIN_INTERVAL: Duration = Duration::from_millis(2);
-const BUNDLED_PROFILE: &str = include_str!("../../profiles/freefire.json");
+const BUNDLED_FREEFIRE: &str = include_str!("../../profiles/freefire.json");
+const BUNDLED_PUBG: &str = include_str!("../../profiles/pubg_mobile.json");
+const BUNDLED_CODM: &str = include_str!("../../profiles/cod_mobile.json");
 const SETTINGS_KEY: &str = "mirrovex.settings";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -117,6 +119,10 @@ fn default_one() -> f32 {
     1.0
 }
 
+fn default_overlay_opacity() -> f32 {
+    0.85
+}
+
 fn default_hw_decode() -> bool {
     cfg!(target_os = "macos")
 }
@@ -139,6 +145,10 @@ pub struct Settings {
     pub device: DeviceKind,
     pub language: Language,
     pub overlay: bool,
+    #[serde(default = "default_overlay_opacity")]
+    pub overlay_opacity: f32,
+    #[serde(default)]
+    pub hide_bar_in_game_mode: bool,
     /// `None` = bundled Free Fire profile.
     pub profile_path: Option<String>,
 }
@@ -162,6 +172,8 @@ impl Default for Settings {
             device: DeviceKind::Iphone,
             language: Language::English,
             overlay: true,
+            overlay_opacity: default_overlay_opacity(),
+            hide_bar_in_game_mode: false,
             profile_path: None,
         }
     }
@@ -259,6 +271,9 @@ fn list_saved_profiles() -> Vec<(String, String)> {
 
 fn load_profile(path: Option<&str>, language: Language) -> Result<Profile, String> {
     match path {
+        None | Some("builtin:freefire") => Profile::from_json(BUNDLED_FREEFIRE),
+        Some("builtin:pubg") => Profile::from_json(BUNDLED_PUBG),
+        Some("builtin:codm") => Profile::from_json(BUNDLED_CODM),
         Some(p) => {
             let json = std::fs::read_to_string(p).map_err(|e| {
                 format!(
@@ -268,7 +283,6 @@ fn load_profile(path: Option<&str>, language: Language) -> Result<Profile, Strin
             })?;
             Profile::from_json(&json).map_err(|e| format!("{p}: {e}"))
         }
-        None => Profile::from_json(BUNDLED_PROFILE),
     }
 }
 
@@ -751,6 +765,15 @@ impl MirrovexApp {
                         {
                             next_profile = Some(None);
                         }
+                        for (id, label) in [
+                            ("builtin:pubg", "PUBG Mobile"),
+                            ("builtin:codm", "Call of Duty: Mobile"),
+                        ] {
+                            let active = self.settings.profile_path.as_deref() == Some(id);
+                            if ui.selectable_label(active, label).clicked() {
+                                next_profile = Some(Some(id.into()));
+                            }
+                        }
                         for (name, path) in &saved_profiles {
                             let active =
                                 self.settings.profile_path.as_deref() == Some(path.as_str());
@@ -824,7 +847,7 @@ impl MirrovexApp {
                 let mut game = self.game_mode;
                 let label = RichText::new(tr(lang, "Game mode", "Chế độ game")).strong();
                 let toggle = mv_keymap::short_label(self.engine.toggle_key());
-                if ui
+                let mut game_btn = ui
                     .add_enabled(
                         self.ready && self.device_running == DeviceKind::Iphone,
                         egui::Button::new(label).selected(game),
@@ -838,9 +861,15 @@ impl MirrovexApp {
                         ),
                         tr(lang, "Toggle:", "Bật/tắt:"),
                         tr(lang, "Exit:", "Thoát:")
-                    ))
-                    .clicked()
-                {
+                    ));
+                if self.device_running == DeviceKind::Android {
+                    game_btn = game_btn.on_disabled_hover_text(tr(
+                        lang,
+                        "Game mode requires iPhone (USB) multi-touch",
+                        "Chế độ game chỉ hỗ trợ iPhone (USB) đa điểm",
+                    ));
+                }
+                if game_btn.clicked() {
                     game = !game;
                     self.set_game_mode(ctx, game);
                 }
@@ -878,9 +907,9 @@ impl MirrovexApp {
             ui.add_space(8.0);
             ui.heading(tr(lang, "Key profile", "Profile phím"));
             ui.label(RichText::new(&self.engine.profile().name).strong());
-            ui.label(match &self.settings.profile_path {
-                Some(p) => format!("File: {p}"),
-                None => tr(lang, "Bundled profile", "Profile có sẵn trong app").into(),
+            ui.label(match self.settings.profile_path.as_deref() {
+                Some(p) if !p.starts_with("builtin:") => format!("File: {p}"),
+                _ => tr(lang, "Bundled profile", "Profile có sẵn trong app").into(),
             });
             ui.horizontal(|ui| {
                 if ui.button(tr(lang, "Open JSON file...", "Mở file JSON…")).clicked()
@@ -936,6 +965,15 @@ impl MirrovexApp {
             if self.native_size[0] > 0 {
                 ui.label(RichText::new(format!("{} {}×{}", tr(lang, "Decoding", "Đang giải mã"), self.native_size[0], self.native_size[1])).weak());
             }
+            ui.add(
+                egui::Slider::new(&mut self.settings.overlay_opacity, 0.2_f32..=1.0_f32)
+                    .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+                    .text(tr(lang, "Overlay opacity", "Độ rõ nút bấm")),
+            );
+            ui.checkbox(
+                &mut self.settings.hide_bar_in_game_mode,
+                tr(lang, "Hide top bar in game mode", "Ẩn thanh công cụ khi vào chế độ game"),
+            );
 
             ui.add_space(8.0);
             ui.heading(tr(lang, "Shortcuts", "Phím tắt"));
@@ -1255,12 +1293,13 @@ impl MirrovexApp {
 
     fn draw_markers(&self, painter: &egui::Painter, rect: Rect) {
         let scale = rect.width();
+        let opacity = self.settings.overlay_opacity.clamp(0.2_f32, 1.0_f32);
         for m in self.engine.markers() {
             let c = Pos2::new(
                 rect.min.x + m.pos[0] * rect.width(),
                 rect.min.y + m.pos[1] * rect.height(),
             );
-            let (fg, bg) = if m.active {
+            let (raw_fg, raw_bg) = if m.active {
                 (
                     crate::GOOD,
                     Color32::from_rgba_unmultiplied(48, 209, 88, 60),
@@ -1271,9 +1310,18 @@ impl MirrovexApp {
                     Color32::from_black_alpha(140),
                 )
             };
+            let fg = scale_alpha(raw_fg, opacity);
+            let bg = scale_alpha(raw_bg, opacity);
             if m.radius > 0.0 {
                 let r = m.radius * scale;
-                painter.circle_stroke(c, r, Stroke::new(2.0_f32, Color32::from_black_alpha(120)));
+                painter.circle_stroke(
+                    c,
+                    r,
+                    Stroke::new(
+                        2.0_f32,
+                        scale_alpha(Color32::from_black_alpha(120), opacity),
+                    ),
+                );
                 painter.circle_stroke(c, r, Stroke::new(1.5_f32, fg));
                 let g = painter.layout_no_wrap(m.label.clone(), FontId::monospace(12.0), fg);
                 let at = Pos2::new(c.x, c.y + r + 12.0);
@@ -1292,6 +1340,11 @@ impl MirrovexApp {
             }
         }
     }
+}
+
+fn scale_alpha(c: Color32, opacity: f32) -> Color32 {
+    let a = ((c.a() as f32) * opacity).round().clamp(0.0, 255.0) as u8;
+    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
 }
 
 fn spawn_winget_install(pkg_args: &[&str]) {
@@ -1572,7 +1625,9 @@ impl eframe::App for MirrovexApp {
         }
         self.flush_touches();
 
-        self.toolbar(ctx);
+        if !(self.game_mode && self.settings.hide_bar_in_game_mode) {
+            self.toolbar(ctx);
+        }
         self.log_panel(ctx);
         self.settings_window(ctx);
         self.editor_panel(ctx);
@@ -1731,5 +1786,14 @@ mod tests {
         let android_vi = setup_steps(DeviceKind::Android, Language::Vietnamese).join(" ");
         assert!(android_vi.contains("Gỡ lỗi USB"));
         assert!(android_vi.contains("ADB"));
+    }
+
+    #[test]
+    fn bundled_game_profiles_load_and_settings_default_new_fields() {
+        assert!(load_profile(Some("builtin:pubg"), Language::English).is_ok());
+        assert!(load_profile(Some("builtin:codm"), Language::English).is_ok());
+        let saved: Settings = serde_json::from_str(r#"{"version":4}"#).unwrap();
+        assert!((saved.overlay_opacity - 0.85).abs() < f32::EPSILON);
+        assert!(!saved.hide_bar_in_game_mode);
     }
 }

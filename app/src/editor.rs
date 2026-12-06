@@ -935,11 +935,67 @@ impl Editor {
                         | Control::Toggle { key, .. }
                         | Control::Macro { key, .. } => key.clone(),
                     };
-                    let text = format!("{:<10} {}", keys, kind_label(c, self.language));
-                    if ui
-                        .selectable_label(self.selected == Some(i), RichText::new(text).monospace())
-                        .clicked()
-                    {
+                    let selected = self.selected == Some(i);
+                    let row_bg = if selected {
+                        crate::ACCENT
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    let badge_bg = if selected {
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 40)
+                    } else {
+                        crate::RAISED
+                    };
+                    let badge_stroke = if selected {
+                        Stroke::NONE
+                    } else {
+                        Stroke::new(1.0_f32, crate::HAIRLINE)
+                    };
+                    let fg = if selected {
+                        Color32::WHITE
+                    } else {
+                        Color32::from_rgb(220, 220, 224)
+                    };
+                    let resp = egui::Frame::new()
+                        .fill(row_bg)
+                        .corner_radius(CornerRadius::same(crate::R_SMALL))
+                        .inner_margin(egui::Margin::symmetric(6, 4))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                let badge_frame = egui::Frame::new()
+                                    .fill(badge_bg)
+                                    .stroke(badge_stroke)
+                                    .corner_radius(CornerRadius::same(crate::R_SMALL))
+                                    .inner_margin(egui::Margin::symmetric(6, 2));
+                                badge_frame.show(ui, |ui| {
+                                    ui.set_min_size(Vec2::new(74.0, 18.0));
+                                    ui.with_layout(
+                                        egui::Layout::centered_and_justified(
+                                            egui::Direction::LeftToRight,
+                                        ),
+                                        |ui| {
+                                            ui.label(
+                                                RichText::new(&keys)
+                                                    .monospace()
+                                                    .size(12.0)
+                                                    .color(fg),
+                                            );
+                                        },
+                                    );
+                                });
+                                ui.add_space(6.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(kind_label(c, self.language)).color(fg),
+                                    )
+                                    .truncate(),
+                                );
+                            });
+                        })
+                        .response
+                        .interact(egui::Sense::click());
+                    if resp.clicked() {
                         self.selected = Some(i);
                     }
                 }
