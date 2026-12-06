@@ -62,21 +62,7 @@ async fn with_timeout<T>(
 /// `%APPDATA%\Mirrovex\ddi` (Windows), `~/Library/Application Support/Mirrovex/ddi` (macOS),
 /// or `$XDG_CONFIG_HOME/mirrovex/ddi` (Linux).
 pub fn cache_dir() -> PathBuf {
-    let base = if cfg!(windows) {
-        std::env::var_os("APPDATA")
-            .map(PathBuf::from)
-            .map(|p| p.join("Mirrovex"))
-    } else if cfg!(target_os = "macos") {
-        std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .map(|p| p.join("Library/Application Support/Mirrovex"))
-    } else {
-        std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-            .map(|p| p.join("mirrovex"))
-    };
-    base.unwrap_or_else(std::env::temp_dir).join("ddi")
+    crate::app_data_dir("ddi")
 }
 
 fn local_ddi_dirs() -> Vec<PathBuf> {

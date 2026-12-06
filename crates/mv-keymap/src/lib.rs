@@ -117,6 +117,31 @@ pub struct MacroStep {
 }
 
 impl Control {
+    /// Returns true if this control listens to `target` without allocating.
+    pub fn matches_key(&self, target: &str) -> bool {
+        match self {
+            Control::Joystick {
+                up,
+                left,
+                down,
+                right,
+                walk_key,
+                ..
+            } => {
+                up == target
+                    || left == target
+                    || down == target
+                    || right == target
+                    || walk_key.as_deref() == Some(target)
+            }
+            Control::Camera { .. } => false,
+            Control::Hold { key, .. }
+            | Control::Tap { key, .. }
+            | Control::Toggle { key, .. }
+            | Control::Macro { key, .. } => key == target,
+        }
+    }
+
     /// Key(s) this control listens to.
     pub fn keys(&self) -> Vec<&str> {
         match self {
@@ -451,22 +476,18 @@ impl Engine {
             self.keys_down.remove(name)
         };
         if !changed {
-            return self
-                .profile
-                .controls
-                .iter()
-                .any(|c| c.keys().contains(&name));
+            return self.profile.controls.iter().any(|c| c.matches_key(name));
         }
         let mut used = false;
         for i in 0..self.profile.controls.len() {
-            let c = &self.profile.controls[i];
-            if !c.keys().contains(&name) {
+            if !self.profile.controls[i].matches_key(name) {
                 continue;
             }
             used = true;
-            match c.clone() {
+            match &self.profile.controls[i] {
                 Control::Joystick { .. } => self.update_joystick(now, t),
                 Control::Hold { pos, .. } => {
+                    let pos = *pos;
                     if pressed {
                         self.press_button(i, pos, now, t);
                     } else {
@@ -474,11 +495,13 @@ impl Engine {
                     }
                 }
                 Control::Tap { pos, .. } => {
+                    let pos = *pos;
                     if pressed && self.buttons[i].slot.is_none() {
                         self.press_button(i, pos, now, t);
                     }
                 }
                 Control::Toggle { pos, .. } => {
+                    let pos = *pos;
                     if pressed {
                         if self.buttons[i].slot.is_some() {
                             self.lift_button(i, t);
@@ -489,9 +512,10 @@ impl Engine {
                 }
                 Control::Macro { steps, .. } => {
                     if pressed && matches!(self.macros[i], MacroPhase::Idle) {
+                        let delay_ms = steps[0].delay_ms;
                         self.macros[i] = MacroPhase::Waiting {
                             step: 0,
-                            due: now + Duration::from_millis(steps[0].delay_ms as u64),
+                            due: now + Duration::from_millis(delay_ms as u64),
                         };
                     }
                 }

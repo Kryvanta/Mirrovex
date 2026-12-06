@@ -1,4 +1,4 @@
-//! Video decoder: pipes Annex-B HEVC or H.264 into `ffmpeg` and reads raw RGBA frames
+//! Video decoder: pipes Annex-B HEVC or H.264 into `ffmpeg` and reads raw RGB24 frames
 //! back. Hardware decode (VideoToolbox on macOS, D3D11VA on Windows) keeps it cheap.
 //!
 //! Supports seamless stream resets (e.g. Android rotation or foldable display transitions)
@@ -22,11 +22,11 @@ use anyhow::{Context, Result, bail};
 use eframe::egui::{self, ColorImage};
 use mv_device::VideoPacket;
 
-use crate::recorder::SharedRecorder;
+use crate::recorder::{self, SharedRecorder};
 
 /// A decoded frame in the device's native buffer orientation.
 pub struct Frame {
-    pub image: ColorImage,
+    pub image: Arc<ColorImage>,
 }
 
 /// Newest decoded frame, taken (moved out) by the GUI - never a queue.
@@ -98,17 +98,21 @@ fn ffmpeg_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(name))
 }
 
-pub(crate) fn ffmpeg_command() -> Command {
+pub(crate) fn no_window_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     #[allow(unused_mut)]
-    let mut c = Command::new(ffmpeg_path());
+    let mut c = Command::new(program);
     #[cfg(windows)]
     {
-        // A GUI app has no console; without this every ffmpeg start would pop one up.
+        // A GUI app has no console; without this every child start would pop one up.
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         c.creation_flags(CREATE_NO_WINDOW);
     }
     c
+}
+
+pub(crate) fn ffmpeg_command() -> Command {
+    no_window_command(ffmpeg_path())
 }
 
 fn hwaccel() -> &'static [&'static str] {
@@ -197,11 +201,11 @@ fn spawn_ffmpeg_process(
         .spawn()
         .context("cannot start ffmpeg")?;
 
-    let stdin = child.stdin.take().unwrap();
-    let mut stdout = child.stdout.take().unwrap();
-    let stderr = child.stderr.take().unwrap();
+    let stdin = child.stdin.take().context("missing ffmpeg stdin pipe")?;
+    let mut stdout = child.stdout.take().context("missing ffmpeg stdout pipe")?;
+    let stderr = child.stderr.take().context("missing ffmpeg stderr pipe")?;
     {
-        let mut guard = shared_child.lock().unwrap();
+        let mut guard = shared_child.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(mut old) = guard.replace(child) {
             let _ = old.kill();
             let _ = old.wait();
@@ -246,14 +250,15 @@ fn spawn_ffmpeg_process(
             let mut seq = 0u64;
             while stdout.read_exact(&mut bytes).is_ok() {
                 seq += 1;
-                if let Some(sent_at) = ts_out.lock().unwrap().pop_front() {
+                if let Some(sent_at) = ts_out.lock().unwrap_or_else(|e| e.into_inner()).pop_front()
+                {
                     latency_ms.store(
                         sent_at.elapsed().as_millis().min(9999) as u32,
                         Ordering::Relaxed,
                     );
                 }
-                let image = ColorImage::from_rgb([w, h], &bytes);
-                *slot.lock().unwrap() = Some(Frame { image });
+                let image = Arc::new(ColorImage::from_rgb([w, h], &bytes));
+                *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(Frame { image });
                 repaint.request_repaint();
             }
             log::info!("decoder stopped after {seq} frames");
@@ -285,7 +290,6 @@ pub fn spawn(
     repaint: egui::Context,
 ) -> Result<(Decoder, SharedFrame, SharedLatencyMs)> {
     log::info!("decoder mode: hwaccel={hw_decode}, max_height={max_height:?}");
-    check_ffmpeg()?;
 
     let slot: SharedFrame = Arc::new(Mutex::new(None));
     let latency_ms: SharedLatencyMs = Arc::new(AtomicU32::new(0));
@@ -313,6 +317,13 @@ pub fn spawn(
                 match pkt {
                     VideoPacket::Reset => {
                         log::info!("decoder resetting for stream geometry change");
+                        let stopped_rec = recorder.lock().unwrap_or_else(|e| e.into_inner()).take();
+                        if let Some(rec) = stopped_rec {
+                            log::warn!("stopping active recording due to stream geometry change");
+                            if let Err(e) = rec.stop() {
+                                log::warn!("recording stop on stream reset failed: {e:#}");
+                            }
+                        }
                         close_active_process(&mut active, &child_sup);
                     }
                     VideoPacket::Data(buf) => {
@@ -353,11 +364,16 @@ pub fn spawn(
                                 close_active_process(&mut active, &child_sup);
                                 continue;
                             }
-                            let mut q = proc.timestamps.lock().unwrap();
-                            if q.len() >= 8 {
-                                q.pop_front();
+                            let is_config_only = recorder::has_param_sets(codec, &buf)
+                                && !recorder::has_keyframe(codec, &buf);
+                            if !is_config_only {
+                                let mut q =
+                                    proc.timestamps.lock().unwrap_or_else(|e| e.into_inner());
+                                if q.len() >= 8 {
+                                    q.pop_front();
+                                }
+                                q.push_back(Instant::now());
                             }
-                            q.push_back(Instant::now());
                         }
                     }
                 }
@@ -384,7 +400,7 @@ fn parse_size(line: &str) -> Option<(usize, usize)> {
         })
 }
 
-pub fn check_ffmpeg() -> Result<()> {
+pub fn check_ffmpeg(language: crate::app::Language) -> Result<()> {
     match ffmpeg_command()
         .arg("-version")
         .stdout(Stdio::null())
@@ -393,9 +409,17 @@ pub fn check_ffmpeg() -> Result<()> {
     {
         Ok(s) if s.success() => Ok(()),
         _ => bail!(if cfg!(windows) {
-            "Không tìm thấy ffmpeg. Cài bằng lệnh `winget install ffmpeg` (rồi mở lại Mirrovex), hoặc chép ffmpeg.exe vào cùng thư mục với mirrovex.exe."
+            crate::app::tr(
+                language,
+                "ffmpeg not found. Run `winget install ffmpeg` (then reopen Mirrovex), or place ffmpeg.exe next to mirrovex.exe.",
+                "Không tìm thấy ffmpeg. Cài bằng lệnh `winget install ffmpeg` (rồi mở lại Mirrovex), hoặc chép ffmpeg.exe vào cùng thư mục với mirrovex.exe.",
+            )
         } else {
-            "Không tìm thấy ffmpeg. Cài bằng `brew install ffmpeg` rồi mở lại Mirrovex."
+            crate::app::tr(
+                language,
+                "ffmpeg not found. Run `brew install ffmpeg` then reopen Mirrovex.",
+                "Không tìm thấy ffmpeg. Cài bằng `brew install ffmpeg` rồi mở lại Mirrovex.",
+            )
         }),
     }
 }

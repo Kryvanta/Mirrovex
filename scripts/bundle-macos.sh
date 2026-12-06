@@ -35,14 +35,17 @@ if [ -n "$FF_ARCH" ]; then
     chmod +x "$APP/Contents/MacOS/ffmpeg"
   fi
 fi
-ICONSET=$(mktemp -d)/Mirrovex.iconset
+ICONSET_DIR=$(mktemp -d)
+trap 'rm -rf "$ICONSET_DIR"' EXIT
+ICONSET="$ICONSET_DIR/Mirrovex.iconset"
 mkdir -p "$ICONSET"
 for s in 16 32 128 256; do
   sips -z $s $s app/assets/icon.png --out "$ICONSET/icon_${s}x${s}.png" >/dev/null
   sips -z $((s * 2)) $((s * 2)) app/assets/icon.png --out "$ICONSET/icon_${s}x${s}@2x.png" >/dev/null
 done
 iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/Mirrovex.icns"
-VERSION=${VERSION:-0.1.0}
+CARGO_VERSION=$(sed -nE 's/^version = "([^"]+)".*/\1/p' Cargo.toml | head -n 1)
+VERSION=${VERSION:-${CARGO_VERSION:-0.3.0}}
 BUILD_NUMBER=${BUILD_NUMBER:-1}
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>

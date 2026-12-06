@@ -3,9 +3,9 @@
 //! One USB-connected iPhone on iOS 27+ (Developer Mode on, Developer Disk Image mounted):
 //!
 //! ```text
-//! usbmuxd ─► CoreDeviceProxy ─► userspace TCP tunnel (no root) ─► RSD
-//!                                   ├─ displayservice: audio+video media stream ─► RTP/HEVC ─► Annex-B
-//!                                   └─ universalhidservice: mainTouchscreen multi-touch reports
+//! usbmuxd -> CoreDeviceProxy -> userspace TCP tunnel (no root) -> RSD
+//!                                   |-- displayservice: audio+video media stream -> RTP/HEVC -> Annex-B
+//!                                   `-- universalhidservice: mainTouchscreen multi-touch reports
 //! ```
 //!
 //! The media stream must stay open for touches to be accepted (backboardd's HID auth gate), so
@@ -100,6 +100,27 @@ impl Button {
             Button::Back | Button::Recents => None,
         }
     }
+}
+
+/// Platform data directory under Mirrovex app support/config (`ddi`, `profiles`, etc.).
+pub fn app_data_dir(subdir: &str) -> std::path::PathBuf {
+    let base = if cfg!(windows) {
+        std::env::var_os("APPDATA")
+            .map(std::path::PathBuf::from)
+            .map(|p| p.join("Mirrovex"))
+    } else if cfg!(target_os = "macos") {
+        std::env::var_os("HOME")
+            .map(std::path::PathBuf::from)
+            .map(|p| p.join("Library/Application Support/Mirrovex"))
+    } else {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config"))
+            })
+            .map(|p| p.join("mirrovex"))
+    };
+    base.unwrap_or_else(std::env::temp_dir).join(subdir)
 }
 
 /// Perform an HTTPS GET request using the already-bundled `idevice` HTTP client.
@@ -231,10 +252,10 @@ pub async fn run(mut io: DeviceIo) {
 const APP_CLOSED: &str = "app closed";
 
 async fn session(io: &mut DeviceIo, send: &impl Fn(DeviceEvent)) -> Result<String, String> {
-    send(DeviceEvent::Status("looking for iPhone on USB…".into()));
+    send(DeviceEvent::Status("looking for iPhone on USB...".into()));
     let (udid, provider) = first_usb_provider("mirrovex").await?;
 
-    send(DeviceEvent::Status("opening CoreDevice tunnel…".into()));
+    send(DeviceEvent::Status("opening CoreDevice tunnel...".into()));
     let proxy = CoreDeviceProxy::connect(&*provider)
         .await
         .map_err(|e| format!("CoreDevice proxy failed (iOS 17+, Developer Mode on?): {e:?}"))?;
@@ -251,7 +272,7 @@ async fn session(io: &mut DeviceIo, send: &impl Fn(DeviceEvent)) -> Result<Strin
         .await
         .map_err(|e| format!("RSD handshake failed: {e:?}"))?;
 
-    send(DeviceEvent::Status("starting screen stream…".into()));
+    send(DeviceEvent::Status("starting screen stream...".into()));
     let mut display = match DisplayServiceClient::connect_rsd(&mut adapter, &mut handshake).await {
         Ok(d) => d,
         Err(e) => {
@@ -537,7 +558,7 @@ async fn session(io: &mut DeviceIo, send: &impl Fn(DeviceEvent)) -> Result<Strin
                 }
             }
             adg = audio_udp.recv() => {
-                // Audio is not played in P1; only track sequence numbers for the receiver report.
+                // Audio is not played yet; only track sequence numbers for the receiver report.
                 if let Ok(adg) = adg
                     && !is_rtcp(&adg.data)
                     && let Some(pkt) = RtpPacket::parse(&adg.data)
@@ -788,14 +809,12 @@ impl AuFramer {
     }
 }
 
-/// True if an Annex-B chunk contains a NAL unit whose HEVC type matches `pred`
-/// (IRAP pictures are 16..=21, VPS/SPS/PPS are 32/33/34).
-fn has_nal(annexb: &[u8], pred: impl Fn(u8) -> bool) -> bool {
+/// True if an Annex-B chunk contains a NAL unit whose first header byte matches `pred`.
+pub fn has_annexb_nal(data: &[u8], pred: impl Fn(u8) -> bool) -> bool {
     let mut i = 0;
-    while i + 3 < annexb.len() {
-        if annexb[i] == 0 && annexb[i + 1] == 0 && annexb[i + 2] == 1 {
-            let nal_type = (annexb[i + 3] >> 1) & 0x3F;
-            if pred(nal_type) {
+    while i + 3 < data.len() {
+        if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
+            if pred(data[i + 3]) {
                 return true;
             }
             i += 3;
@@ -804,6 +823,12 @@ fn has_nal(annexb: &[u8], pred: impl Fn(u8) -> bool) -> bool {
         }
     }
     false
+}
+
+/// True if an Annex-B chunk contains a NAL unit whose HEVC type matches `pred`
+/// (IRAP pictures are 16..=21, VPS/SPS/PPS are 32/33/34).
+fn has_nal(annexb: &[u8], pred: impl Fn(u8) -> bool) -> bool {
+    has_annexb_nal(annexb, |h| pred((h >> 1) & 0x3F))
 }
 
 /// Returns true when both frames carry the exact same set of pressed finger identities,

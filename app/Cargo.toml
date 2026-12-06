@@ -3,7 +3,7 @@ name = "mirrovex"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Mirrovex: mirror a USB iPhone, control it with mouse and keyboard."
+description = "Mirrovex: mirror a USB iPhone or Android phone, control it with mouse and keyboard."
 
 [dependencies]
 mv-touch = { path = "../crates/mv-touch" }

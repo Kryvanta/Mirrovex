@@ -17,7 +17,12 @@ pub struct LogLines(Arc<Mutex<VecDeque<(log::Level, String)>>>);
 
 impl LogLines {
     pub fn snapshot(&self) -> Vec<(log::Level, String)> {
-        self.0.lock().unwrap().iter().cloned().collect()
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .cloned()
+            .collect()
     }
 }
 
@@ -44,11 +49,11 @@ impl log::Log for Logger {
         let line = format!("{h:02}:{m:02}:{s:02} {:<5} {}", r.level(), r.args());
         eprintln!("{line}");
         if let Some(f) = &self.file {
-            let _ = writeln!(f.lock().unwrap(), "{line}");
+            let _ = writeln!(f.lock().unwrap_or_else(|e| e.into_inner()), "{line}");
         }
         // Per-frame debug noise stays out of the panel.
         if r.level() <= log::Level::Info {
-            let mut q = self.lines.0.lock().unwrap();
+            let mut q = self.lines.0.lock().unwrap_or_else(|e| e.into_inner());
             if q.len() == KEEP {
                 q.pop_front();
             }

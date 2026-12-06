@@ -5,6 +5,8 @@ use std::{sync::mpsc, thread};
 use eframe::egui;
 use serde::Deserialize;
 
+const RELEASE_URL_PREFIX: &str = "https://github.com/Kryvanta/Mirrovex/";
+
 const LATEST_RELEASE_API: &str = "https://api.github.com/repos/Kryvanta/Mirrovex/releases/latest";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,7 +34,7 @@ fn parse_version_tuple(tag: &str) -> Option<(u64, u64, u64)> {
     Some((major, minor, patch))
 }
 
-pub fn is_newer(latest_tag: &str, current_version: &str) -> bool {
+fn is_newer(latest_tag: &str, current_version: &str) -> bool {
     match (
         parse_version_tuple(latest_tag),
         parse_version_tuple(current_version),
@@ -48,6 +50,9 @@ fn parse_release_json(body: &[u8], current_version: &str) -> UpdateState {
     };
     let clean_ver = payload.tag_name.trim_start_matches('v').to_string();
     if is_newer(&payload.tag_name, current_version) {
+        if !payload.html_url.starts_with(RELEASE_URL_PREFIX) {
+            return UpdateState::Error("unexpected release URL".into());
+        }
         UpdateState::Available {
             version: clean_ver,
             url: payload.html_url,
@@ -59,7 +64,8 @@ fn parse_release_json(body: &[u8], current_version: &str) -> UpdateState {
 
 pub fn check_latest(ctx: egui::Context) -> mpsc::Receiver<UpdateState> {
     let (tx, rx) = mpsc::channel();
-    thread::Builder::new()
+    let tx_err = tx.clone();
+    if let Err(e) = thread::Builder::new()
         .name("update-check".into())
         .spawn(move || {
             let current = env!("CARGO_PKG_VERSION");
@@ -78,7 +84,11 @@ pub fn check_latest(ctx: egui::Context) -> mpsc::Receiver<UpdateState> {
             let _ = tx.send(state);
             ctx.request_repaint();
         })
-        .ok();
+    {
+        let _ = tx_err.send(UpdateState::Error(format!(
+            "cannot start update check: {e}"
+        )));
+    }
     rx
 }
 

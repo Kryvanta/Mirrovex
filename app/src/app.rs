@@ -56,6 +56,15 @@ pub enum Language {
     Vietnamese,
 }
 
+pub(crate) fn mouse_button_name(button: egui::PointerButton) -> Option<&'static str> {
+    match button {
+        egui::PointerButton::Primary => Some("MouseLeft"),
+        egui::PointerButton::Secondary => Some("MouseRight"),
+        egui::PointerButton::Middle => Some("MouseMiddle"),
+        _ => None,
+    }
+}
+
 pub(crate) fn tr(
     language: Language,
     english: &'static str,
@@ -82,7 +91,7 @@ enum StatusSource {
 impl StatusSource {
     fn text(&self, language: Language) -> String {
         match self {
-            Self::Starting => tr(language, "Starting...", "Đang khởi động…").into(),
+            Self::Starting => tr(language, "Starting...", "Đang khởi động...").into(),
             Self::Looking => tr(language, "Looking for phone...", "Đang tìm điện thoại...").into(),
             Self::Device(s) => translate_status(s, language),
             Self::Connected {
@@ -94,7 +103,7 @@ impl StatusSource {
                 DeviceKind::Android => {
                     if !multi_touch {
                         "Android (ADB)".into()
-                    } else if udid.contains(':') || udid.contains("._adb") {
+                    } else if android::is_wifi_serial(udid) {
                         "Android (Wi-Fi)".into()
                     } else {
                         "Android (USB)".into()
@@ -104,7 +113,7 @@ impl StatusSource {
             Self::Retrying(s) => format!(
                 "{}: {}",
                 translate_status(s, language),
-                tr(language, "retrying...", "đang thử lại…")
+                tr(language, "retrying...", "đang thử lại...")
             ),
         }
     }
@@ -171,6 +180,8 @@ pub struct Settings {
     pub android_wifi: bool,
     #[serde(default)]
     pub android_serial: Option<String>,
+    #[serde(default)]
+    pub android_use_root: bool,
     pub language: Language,
     pub overlay: bool,
     #[serde(default = "default_overlay_opacity")]
@@ -201,6 +212,7 @@ impl Default for Settings {
             device: DeviceKind::Iphone,
             android_wifi: false,
             android_serial: None,
+            android_use_root: false,
             language: Language::English,
             overlay: true,
             overlay_opacity: default_overlay_opacity(),
@@ -230,6 +242,13 @@ impl Settings {
     }
 }
 
+enum BgEvent {
+    AndroidDevices(Vec<android::AndroidDevice>),
+    WifiAdb(Result<String, String>),
+    OlyvexisLink(Result<String, String>),
+    CaptureNotice(bool, String),
+}
+
 pub struct MirrovexApp {
     logs: logbuf::LogLines,
     settings: Settings,
@@ -248,6 +267,7 @@ pub struct MirrovexApp {
     device_running: DeviceKind,
     android_wifi_running: bool,
     android_serial_running: Option<String>,
+    android_use_root_running: bool,
 
     // device state
     ready: bool,
@@ -261,7 +281,7 @@ pub struct MirrovexApp {
 
     // picture & capture
     texture: Option<TextureHandle>,
-    last_frame: Option<ColorImage>,
+    last_frame: Option<Arc<ColorImage>>,
     native_size: [usize; 2],
     video_rect: Option<Rect>,
     fps_count: u32,
@@ -282,11 +302,14 @@ pub struct MirrovexApp {
     // panels & updates
     show_settings: bool,
     show_log: bool,
+    saved_profiles: Vec<(String, String)>,
     android_devices: Vec<android::AndroidDevice>,
     link_status: Option<(bool, String)>,
     diag_copied: bool,
     update_state: UpdateState,
     update_rx: Option<mpsc::Receiver<UpdateState>>,
+    bg_tx: mpsc::Sender<BgEvent>,
+    bg_rx: mpsc::Receiver<BgEvent>,
     /// Keymap editor open (picture clicks edit the layout instead of touching the phone).
     editor: Option<editor::Editor>,
 }
@@ -338,6 +361,13 @@ pub(crate) fn key_name(k: Key) -> String {
     }
 }
 
+fn should_send_touch(touches: &TouchState, last_sent: Instant, now: Instant) -> bool {
+    let elapsed = now.saturating_duration_since(last_sent);
+    touches.is_urgent()
+        || (touches.is_dirty() && elapsed >= MOVE_MIN_INTERVAL)
+        || (touches.active_count() > 0 && elapsed >= HOLD_RESEND)
+}
+
 impl MirrovexApp {
     pub fn new(cc: &eframe::CreationContext<'_>, logs: logbuf::LogLines) -> Self {
         let settings: Settings = cc
@@ -349,7 +379,7 @@ impl MirrovexApp {
             match load_profile(settings.profile_path.as_deref(), settings.language) {
                 Ok(p) => (p, None),
                 Err(e) => {
-                    log::warn!("{e} - dùng profile Free Fire mặc định");
+                    log::warn!("{e} - falling back to bundled Free Fire profile");
                     (
                         load_profile(None, settings.language).expect("bundled profile"),
                         Some(e),
@@ -357,6 +387,8 @@ impl MirrovexApp {
                 }
             };
         let language = settings.language;
+        let (bg_tx, bg_rx) = mpsc::channel();
+        let saved_profiles = list_saved_profiles();
         let mut app = Self {
             logs,
             quality_running: settings.quality,
@@ -364,6 +396,7 @@ impl MirrovexApp {
             device_running: settings.device,
             android_wifi_running: settings.android_wifi,
             android_serial_running: settings.android_serial.clone(),
+            android_use_root_running: settings.android_use_root,
             settings,
             fatal: None,
             events: None,
@@ -374,7 +407,7 @@ impl MirrovexApp {
             _decoder: None,
             ready: false,
             capabilities: DeviceCapabilities::default(),
-            status: tr(language, "Starting...", "Đang khởi động…").into(),
+            status: tr(language, "Starting...", "Đang khởi động...").into(),
             status_source: StatusSource::Starting,
             status_is_error: false,
             orientation: Orientation::Portrait,
@@ -398,15 +431,18 @@ impl MirrovexApp {
             prev_mods: Modifiers::NONE,
             show_settings: false,
             show_log: false,
+            saved_profiles,
             android_devices: Vec::new(),
             link_status: None,
             diag_copied: false,
             update_state: UpdateState::Idle,
             update_rx: None,
+            bg_tx,
+            bg_rx,
             editor: None,
         };
         app.apply_camera_tuning();
-        app.refresh_android_devices();
+        app.refresh_android_devices(&cc.egui_ctx);
         app.start_backend(&cc.egui_ctx);
         app
     }
@@ -419,14 +455,27 @@ impl MirrovexApp {
         self.engine.set_camera_ads_scale(self.settings.ads_scale);
     }
 
-    fn refresh_android_devices(&mut self) {
-        if let Ok(list) = android::list_devices(self.settings.android_wifi) {
-            self.android_devices = list;
-        }
+    fn refresh_saved_profiles(&mut self) {
+        self.saved_profiles = list_saved_profiles();
+    }
+
+    fn refresh_android_devices(&self, ctx: &egui::Context) {
+        let include_wifi = self.settings.android_wifi;
+        let tx = self.bg_tx.clone();
+        let repaint = ctx.clone();
+        let _ = thread::Builder::new()
+            .name("adb-list".into())
+            .spawn(move || match android::list_devices(include_wifi) {
+                Ok(list) => {
+                    let _ = tx.send(BgEvent::AndroidDevices(list));
+                    repaint.request_repaint();
+                }
+                Err(e) => log::debug!("adb devices refresh failed: {e}"),
+            });
     }
 
     fn start_backend(&mut self, ctx: &egui::Context) {
-        if let Err(e) = decoder::check_ffmpeg() {
+        if let Err(e) = decoder::check_ffmpeg(self.settings.language) {
             self.fatal = Some(e.to_string());
             return;
         }
@@ -469,10 +518,12 @@ impl MirrovexApp {
         self.device_running = self.settings.device;
         self.android_wifi_running = self.settings.android_wifi;
         self.android_serial_running = self.settings.android_serial.clone();
+        self.android_use_root_running = self.settings.android_use_root;
         let android_cfg = android::AndroidConfig {
             max_height: self.settings.quality.max_height(),
             include_wifi: self.settings.android_wifi,
             selected_serial: self.settings.android_serial.clone(),
+            use_root: self.settings.android_use_root,
         };
         let io = DeviceIo {
             video: video_tx,
@@ -481,24 +532,35 @@ impl MirrovexApp {
             events: event_tx,
         };
         let repaint = ctx.clone();
-        let _ = thread::Builder::new().name("device".into()).spawn(move || {
-            let rt = tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()
-                .expect("tokio");
+        if let Err(e) = thread::Builder::new().name("device".into()).spawn(move || {
             match codec {
-                decoder::Codec::Hevc => rt.block_on(mv_device::run(io)),
+                decoder::Codec::Hevc => {
+                    match tokio::runtime::Builder::new_multi_thread()
+                        .enable_all()
+                        .build()
+                    {
+                        Ok(rt) => rt.block_on(mv_device::run(io)),
+                        Err(e) => {
+                            let _ = io
+                                .events
+                                .send(DeviceEvent::Error(format!("tokio runtime failed: {e}")));
+                        }
+                    }
+                }
                 decoder::Codec::H264 => android::run(io, android_cfg),
             }
             repaint.request_repaint();
-        });
+        }) {
+            self.fatal = Some(format!("cannot start device thread: {e}"));
+            return;
+        }
         self.events = Some(event_rx);
         self.touch_tx = Some(touch_tx);
         self.button_tx = Some(button_tx);
     }
 
     fn restart_backend(&mut self, ctx: &egui::Context) {
-        self.stop_recording();
+        self.stop_recording(Some(ctx));
         self.set_game_mode(ctx, false);
         self.lift_all();
         self.events = None;
@@ -553,7 +615,7 @@ impl MirrovexApp {
                     continue;
                 }
                 DeviceEvent::Error(e) | DeviceEvent::Disconnected(e) => {
-                    self.stop_recording();
+                    self.stop_recording(None);
                     self.engine.release_all(&mut self.touches);
                     self.ready = false;
                     self.capabilities = DeviceCapabilities::default();
@@ -597,13 +659,10 @@ impl MirrovexApp {
         if !self.ready {
             return;
         }
-        let elapsed = self.last_sent.elapsed();
-        let send = self.touches.is_urgent()
-            || (self.touches.is_dirty() && elapsed >= MOVE_MIN_INTERVAL)
-            || (self.touches.active_count() > 0 && elapsed >= HOLD_RESEND);
-        if send {
+        let now = Instant::now();
+        if should_send_touch(&self.touches, self.last_sent, now) {
             let _ = tx.send(self.touches.frame());
-            self.last_sent = Instant::now();
+            self.last_sent = now;
         }
     }
 
@@ -614,33 +673,42 @@ impl MirrovexApp {
         }
     }
 
-    fn take_screenshot(&mut self) {
+    fn take_screenshot(&mut self, ctx: &egui::Context) {
         let lang = self.settings.language;
-        let Some(image) = self.last_frame.as_ref() else {
+        let Some(image) = self.last_frame.as_ref().map(Arc::clone) else {
             return;
         };
+        let orientation = self.orientation;
         let path =
             recorder::default_capture_dir().join(recorder::capture_filename("Mirrovex", "png"));
-        match recorder::save_screenshot_png(image, self.orientation, &path) {
-            Ok(()) => {
-                let msg = format!(
-                    "{}: {}",
-                    tr(lang, "Saved screenshot", "Đã lưu ảnh"),
-                    path.file_name().unwrap_or_default().to_string_lossy()
-                );
-                log::info!("screenshot saved: {}", path.display());
-                self.capture_notice = Some((true, msg, Instant::now()));
-            }
-            Err(e) => {
-                log::warn!("screenshot failed: {e:#}");
-                self.capture_notice = Some((false, format!("{e}"), Instant::now()));
-            }
-        }
+        let tx = self.bg_tx.clone();
+        let repaint = ctx.clone();
+        let _ = thread::Builder::new()
+            .name("screenshot".into())
+            .spawn(move || {
+                let notice = match recorder::save_screenshot_png(&image, orientation, &path) {
+                    Ok(()) => {
+                        let msg = format!(
+                            "{}: {}",
+                            tr(lang, "Saved screenshot", "Đã lưu ảnh"),
+                            path.file_name().unwrap_or_default().to_string_lossy()
+                        );
+                        log::info!("screenshot saved: {}", path.display());
+                        (true, msg)
+                    }
+                    Err(e) => {
+                        log::warn!("screenshot failed: {e:#}");
+                        (false, format!("{e}"))
+                    }
+                };
+                let _ = tx.send(BgEvent::CaptureNotice(notice.0, notice.1));
+                repaint.request_repaint();
+            });
     }
 
-    fn toggle_recording(&mut self) {
+    fn toggle_recording(&mut self, ctx: &egui::Context) {
         if self.recording_started.is_some() {
-            self.stop_recording();
+            self.stop_recording(Some(ctx));
             return;
         }
         let lang = self.settings.language;
@@ -652,7 +720,7 @@ impl MirrovexApp {
             recorder::default_capture_dir().join(recorder::capture_filename("Mirrovex", "mp4"));
         match Recorder::start(path, codec) {
             Ok(rec) => {
-                *self.recorder.lock().unwrap() = Some(rec);
+                *self.recorder.lock().unwrap_or_else(|e| e.into_inner()) = Some(rec);
                 self.recording_started = Some(Instant::now());
             }
             Err(e) => {
@@ -666,27 +734,42 @@ impl MirrovexApp {
         }
     }
 
-    fn stop_recording(&mut self) {
+    fn stop_recording(&mut self, ctx: Option<&egui::Context>) {
         self.recording_started = None;
-        let Some(rec) = self.recorder.lock().unwrap().take() else {
+        let Some(rec) = self
+            .recorder
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        else {
             return;
         };
         let lang = self.settings.language;
-        match rec.stop() {
-            Ok(path) => {
-                let msg = format!(
-                    "{}: {}",
-                    tr(lang, "Saved video", "Đã lưu video"),
-                    path.file_name().unwrap_or_default().to_string_lossy()
-                );
-                log::info!("recording saved: {}", path.display());
-                self.capture_notice = Some((true, msg, Instant::now()));
-            }
-            Err(e) => {
-                log::warn!("recording stop failed: {e:#}");
-                self.capture_notice = Some((false, format!("{e}"), Instant::now()));
-            }
-        }
+        let tx = self.bg_tx.clone();
+        let repaint = ctx.cloned();
+        let _ = thread::Builder::new()
+            .name("record-stop".into())
+            .spawn(move || {
+                let notice = match rec.stop() {
+                    Ok(path) => {
+                        let msg = format!(
+                            "{}: {}",
+                            tr(lang, "Saved video", "Đã lưu video"),
+                            path.file_name().unwrap_or_default().to_string_lossy()
+                        );
+                        log::info!("recording saved: {}", path.display());
+                        (true, msg)
+                    }
+                    Err(e) => {
+                        log::warn!("recording stop failed: {e:#}");
+                        (false, format!("{e}"))
+                    }
+                };
+                let _ = tx.send(BgEvent::CaptureNotice(notice.0, notice.1));
+                if let Some(r) = repaint {
+                    r.request_repaint();
+                }
+            });
     }
 
     // ---------------------------------------------------------------- game mode
@@ -746,15 +829,16 @@ impl MirrovexApp {
 
     fn poll_frame(&mut self, ctx: &egui::Context) {
         let Some(frames) = &self.frames else { return };
-        let Some(frame) = frames.lock().unwrap().take() else {
+        let Some(frame) = frames.lock().unwrap_or_else(|e| e.into_inner()).take() else {
             return;
         };
         let size = frame.image.size;
-        self.last_frame = Some(frame.image.clone());
+        self.last_frame = Some(Arc::clone(&frame.image));
+        let image_data = egui::ImageData::Color(frame.image);
         match &mut self.texture {
-            Some(t) => t.set(frame.image, TextureOptions::LINEAR),
+            Some(t) => t.set(image_data, TextureOptions::LINEAR),
             None => {
-                self.texture = Some(ctx.load_texture("iphone", frame.image, TextureOptions::LINEAR))
+                self.texture = Some(ctx.load_texture("iphone", image_data, TextureOptions::LINEAR))
             }
         }
         if size != self.native_size {
@@ -903,7 +987,6 @@ impl MirrovexApp {
                 }
 
                 let mut next_profile: Option<Option<String>> = None;
-                let saved_profiles = list_saved_profiles();
                 egui::ComboBox::from_id_salt("toolbar_profile")
                     .selected_text(&self.engine.profile().name)
                     .width(150.0)
@@ -927,7 +1010,7 @@ impl MirrovexApp {
                                 next_profile = Some(Some(id.into()));
                             }
                         }
-                        for (name, path) in &saved_profiles {
+                        for (name, path) in &self.saved_profiles {
                             let active =
                                 self.settings.profile_path.as_deref() == Some(path.as_str());
                             if ui.selectable_label(active, name).clicked() {
@@ -945,7 +1028,11 @@ impl MirrovexApp {
                         RichText::new(tr(lang, "Log", "Nhật ký")).color(crate::WARN),
                     );
                 }
+                let settings_before = self.show_settings;
                 ui.toggle_value(&mut self.show_settings, tr(lang, "Settings", "Cài đặt"));
+                if !settings_before && self.show_settings {
+                    self.refresh_saved_profiles();
+                }
                 let editing = self.editor.is_some();
                 if ui
                     .add(egui::Button::new(tr(lang, "Edit keys", "Sửa phím")).selected(editing))
@@ -1021,7 +1108,7 @@ impl MirrovexApp {
                     ))
                     .clicked()
                 {
-                    self.take_screenshot();
+                    self.take_screenshot(ctx);
                 }
                 let rec_label = if let Some(started) = self.recording_started {
                     let secs = started.elapsed().as_secs();
@@ -1048,7 +1135,7 @@ impl MirrovexApp {
                     ))
                     .clicked()
                 {
-                    self.toggle_recording();
+                    self.toggle_recording(ctx);
                 }
                 ui.toggle_value(
                     &mut self.settings.overlay,
@@ -1124,8 +1211,16 @@ impl MirrovexApp {
                     tr(lang, "Allow ADB over Wi-Fi", "Cho phép ADB qua Wi-Fi"),
                 );
                 if self.settings.android_wifi != wifi_before {
-                    self.refresh_android_devices();
+                    self.refresh_android_devices(ctx);
                 }
+                ui.checkbox(
+                    &mut self.settings.android_use_root,
+                    tr(
+                        lang,
+                        "Prefer Root (su) for Agent & Wi-Fi ADB",
+                        "Ưu tiên Root (su) cho Agent & Wi-Fi ADB",
+                    ),
+                );
                 let selected_label = match self.settings.android_serial.as_deref() {
                     None => tr(lang, "Auto (first available)", "Tự động (máy đầu tiên)").to_string(),
                     Some(serial) => self
@@ -1171,7 +1266,37 @@ impl MirrovexApp {
                         .small_button(tr(lang, "Refresh", "Làm mới"))
                         .clicked()
                     {
-                        self.refresh_android_devices();
+                        self.refresh_android_devices(ctx);
+                    }
+                    if ui
+                        .small_button(tr(lang, "Enable Wi-Fi ADB", "Bật ADB Wi-Fi"))
+                        .clicked()
+                    {
+                        let serial = self
+                            .settings
+                            .android_serial
+                            .clone()
+                            .or_else(|| self.android_devices.first().map(|d| d.serial.clone()));
+                        if let Some(target) = serial {
+                            let use_root = self.settings.android_use_root;
+                            let tx = self.bg_tx.clone();
+                            let repaint = ctx.clone();
+                            let _ = thread::Builder::new().name("wifi-adb".into()).spawn(move || {
+                                let res = android::enable_wifi_adb(&target, 5555, use_root);
+                                let _ = tx.send(BgEvent::WifiAdb(res));
+                                repaint.request_repaint();
+                            });
+                        } else {
+                            self.link_status = Some((
+                                false,
+                                tr(
+                                    lang,
+                                    "No Android device selected; connect USB or tap Refresh.",
+                                    "Chưa có máy Android; hãy cắm USB hoặc bấm Làm mới.",
+                                )
+                                .to_string(),
+                            ));
+                        }
                     }
                 });
                 ui.label(
@@ -1187,6 +1312,7 @@ impl MirrovexApp {
             if self.settings.device != self.device_running
                 || self.settings.android_wifi != self.android_wifi_running
                 || self.settings.android_serial != self.android_serial_running
+                || self.settings.android_use_root != self.android_use_root_running
             {
                 self.restart_backend(ctx);
             }
@@ -1217,7 +1343,10 @@ impl MirrovexApp {
                 }
                 if ui.button(tr(lang, "Duplicate", "Nhân bản")).clicked() {
                     match editor::duplicate_profile(self.engine.profile(), lang) {
-                        Ok(path) => self.apply_profile(Some(path.display().to_string())),
+                        Ok(path) => {
+                            self.refresh_saved_profiles();
+                            self.apply_profile(Some(path.display().to_string()));
+                        }
                         Err(e) => self.profile_error = Some(e),
                     }
                 }
@@ -1228,7 +1357,10 @@ impl MirrovexApp {
                         .clicked()
                 {
                     match editor::delete_saved_profile(&PathBuf::from(&p)) {
-                        Ok(()) => self.apply_profile(None),
+                        Ok(()) => {
+                            self.refresh_saved_profiles();
+                            self.apply_profile(None);
+                        }
                         Err(e) => self.profile_error = Some(e),
                     }
                 }
@@ -1335,25 +1467,15 @@ impl MirrovexApp {
                     let serial = self
                         .settings
                         .android_serial
-                        .as_deref()
+                        .clone()
                         .filter(|s| !s.is_empty());
-                    match android::forward_olyvexis(serial, android::OLYVEXIS_DEFAULT_PORT) {
-                        Ok(url) => {
-                            log::info!("kryvanta-link: forwarded Olyvexis at {url}");
-                            ctx.open_url(egui::OpenUrl::new_tab(url.clone()));
-                            self.link_status = Some((
-                                true,
-                                format!(
-                                    "{} {url}",
-                                    tr(lang, "Forwarded", "Đã chuyển tiếp")
-                                ),
-                            ));
-                        }
-                        Err(e) => {
-                            log::warn!("kryvanta-link: {e}");
-                            self.link_status = Some((false, e));
-                        }
-                    }
+                    let tx = self.bg_tx.clone();
+                    let repaint = ctx.clone();
+                    let _ = thread::Builder::new().name("olyvexis-link".into()).spawn(move || {
+                        let res = android::forward_olyvexis(serial.as_deref(), android::OLYVEXIS_DEFAULT_PORT);
+                        let _ = tx.send(BgEvent::OlyvexisLink(res));
+                        repaint.request_repaint();
+                    });
                 }
             });
             if let Some((ok, msg)) = &self.link_status {
@@ -1445,12 +1567,13 @@ impl MirrovexApp {
             .map(|(_, line)| line)
             .collect();
         format!(
-            "Mirrovex: v{}\nHost: {} ({})\nDevice mode: {:?} (Wi-Fi ADB: {})\nStatus: {}\nVideo: {}x{}, {} fps, quality={:?}, hw_decode={}\nMulti-touch: {}\n\nRecent log:\n{}",
+            "Mirrovex: v{}\nHost: {} ({})\nDevice mode: {:?} (Wi-Fi ADB: {}, Root: {})\nStatus: {}\nVideo: {}x{}, {} fps, quality={:?}, hw_decode={}\nMulti-touch: {}\n\nRecent log:\n{}",
             env!("CARGO_PKG_VERSION"),
             std::env::consts::OS,
             std::env::consts::ARCH,
             self.device_running,
             self.android_wifi_running,
+            self.android_use_root_running,
             self.status,
             self.native_size[0],
             self.native_size[1],
@@ -1499,6 +1622,7 @@ impl MirrovexApp {
                     Ok(path) => {
                         let path = path.display().to_string();
                         log::info!("profile saved: {path}");
+                        self.refresh_saved_profiles();
                         self.apply_profile(Some(path));
                         self.editor = None;
                     }
@@ -1852,13 +1976,6 @@ fn translate_status(s: &str, language: Language) -> String {
             "Chưa thấy Android - mở khoá máy và bật Gỡ lỗi USB",
         )
         .into()
-    } else if l.contains("multiple android devices") {
-        tr(
-            language,
-            "Multiple Android devices over USB - connect only one",
-            "Có nhiều điện thoại Android qua USB - chỉ giữ một thiết bị",
-        )
-        .into()
     } else if l.contains("android screen stream ended") {
         tr(language, "Screen stream ended", "Luồng màn hình đã dừng").into()
     } else if l.contains("looking for iphone") || l.contains("looking for android") {
@@ -1972,9 +2089,7 @@ impl eframe::App for MirrovexApp {
             let sent_at = Instant::now();
             if let Some(tx) = touch_tx.as_ref()
                 && ready
-                && (touches.is_urgent()
-                    || (touches.is_dirty()
-                        && sent_at.saturating_duration_since(*ls) >= MOVE_MIN_INTERVAL))
+                && should_send_touch(touches, *ls, sent_at)
             {
                 let _ = tx.send(touches.frame());
                 *ls = sent_at;
@@ -2030,12 +2145,7 @@ impl eframe::App for MirrovexApp {
                     &mut self.touches,
                     last_sent,
                 );
-                let name = match button {
-                    egui::PointerButton::Primary => Some("MouseLeft"),
-                    egui::PointerButton::Secondary => Some("MouseRight"),
-                    egui::PointerButton::Middle => Some("MouseMiddle"),
-                    _ => None,
-                };
+                let name = mouse_button_name(*button);
                 if let Some(n) = name
                     && ready
                 {
@@ -2078,12 +2188,49 @@ impl eframe::App for MirrovexApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let lang = self.settings.language;
+        while let Ok(ev) = self.bg_rx.try_recv() {
+            match ev {
+                BgEvent::AndroidDevices(list) => self.android_devices = list,
+                BgEvent::WifiAdb(Ok(msg)) => {
+                    log::info!("{msg}");
+                    self.link_status = Some((true, msg));
+                    self.refresh_android_devices(ctx);
+                }
+                BgEvent::WifiAdb(Err(err)) => {
+                    log::warn!("enable wifi adb failed: {err}");
+                    self.link_status = Some((false, err));
+                }
+                BgEvent::OlyvexisLink(Ok(url)) => {
+                    log::info!("kryvanta-link: forwarded Olyvexis at {url}");
+                    ctx.open_url(egui::OpenUrl::new_tab(url.clone()));
+                    self.link_status = Some((
+                        true,
+                        format!("{} {url}", tr(lang, "Forwarded", "Đã chuyển tiếp")),
+                    ));
+                }
+                BgEvent::OlyvexisLink(Err(e)) => {
+                    log::warn!("kryvanta-link: {e}");
+                    self.link_status = Some((false, e));
+                }
+                BgEvent::CaptureNotice(ok, msg) => {
+                    self.capture_notice = Some((ok, msg, Instant::now()));
+                }
+            }
+        }
         self.handle_device_events();
-        if let Some(rx) = &self.update_rx
-            && let Ok(state) = rx.try_recv()
-        {
-            self.update_state = state;
-            self.update_rx = None;
+        if let Some(rx) = &self.update_rx {
+            match rx.try_recv() {
+                Ok(state) => {
+                    self.update_state = state;
+                    self.update_rx = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.update_state = UpdateState::Error("update check aborted".into());
+                    self.update_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
         }
         if let Some((_, _, at)) = &self.capture_notice
             && at.elapsed() >= Duration::from_secs(4)
@@ -2108,12 +2255,14 @@ impl eframe::App for MirrovexApp {
         self.settings_window(ctx);
         self.editor_panel(ctx);
         self.picture(ctx);
-        if self.game_mode {
-            let tick_ms = if self.engine.needs_fast_tick() { 4 } else { 16 };
-            ctx.request_repaint_after(Duration::from_millis(tick_ms));
+        let tick_ms = if self.game_mode && self.engine.needs_fast_tick() {
+            4
+        } else if self.ready {
+            16
         } else {
-            ctx.request_repaint_after(Duration::from_millis(16));
-        }
+            100
+        };
+        ctx.request_repaint_after(Duration::from_millis(tick_ms));
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
@@ -2209,7 +2358,7 @@ mod tests {
         );
         assert_eq!(
             status.text(Language::Vietnamese),
-            "Cắm cáp USB, mở khoá iPhone và bấm Tin cậy: đang thử lại…"
+            "Cắm cáp USB, mở khoá iPhone và bấm Tin cậy: đang thử lại..."
         );
         let ready = StatusSource::Connected {
             kind: DeviceKind::Iphone,
@@ -2294,5 +2443,6 @@ mod tests {
         assert!((migrated.ads_scale - 1.0).abs() < f32::EPSILON);
         assert!(!migrated.android_wifi);
         assert!(migrated.android_serial.is_none());
+        assert!(!migrated.android_use_root);
     }
 }

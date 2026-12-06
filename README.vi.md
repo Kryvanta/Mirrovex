@@ -43,7 +43,7 @@
 
 Bản cài mới mở giao diện tiếng Anh. Chọn **Settings > Language / Ngôn ngữ** để đổi giữa tiếng Anh và tiếng Việt. Cấu hình đã lưu trước đây tiếp tục dùng tiếng Việt cho đến khi bạn đổi.
 
-Với Android, chọn **Android** trong Cài đặt. Android Engine 2.0 tự đẩy một DEX agent gọn nhẹ (`mirrovex-agent.jar`) qua ADB (`app_process` + `adb forward`) mà không cần cài APK hay root, cho phép phản chiếu H.264 60 fps, tự xoay màn hình, đa điểm 5 ngón, Chế độ game và các nút Quay lại / Home / Đa nhiệm. Bạn có thể bật thêm **Cho phép ADB qua Wi-Fi** và chọn máy Android cụ thể trong Cài đặt. Nếu gặp ROM không tương thích với agent, Mirrovex tự động lùi về chế độ ADB `screenrecord` và chạm một ngón.
+Với Android, chọn **Android** trong Cài đặt. Android Engine 2.0 tự đẩy một DEX agent gọn nhẹ (`mirrovex-agent.jar`) qua ADB (`app_process` + `adb forward`) mà không cần cài APK hay root, cho phép phản chiếu H.264 60 fps, tự xoay màn hình, đa điểm 5 ngón, Chế độ game và các nút Quay lại / Home / Đa nhiệm. Bạn có thể bật thêm **Cho phép ADB qua Wi-Fi**, **Ưu tiên Root (su) cho Agent & Wi-Fi ADB** (tự lùi về shell `uid=2000` nếu lỗi khởi chạy) và nút **Bật ADB Wi-Fi** trong Cài đặt. Nếu gặp ROM không tương thích với agent, Mirrovex tự động lùi về chế độ ADB `screenrecord` và chạm một ngón.
 
 Nếu chưa có hình, mở khóa điện thoại và kiểm tra cáp USB. Trên iPhone, bấm **Tin cậy** và xác nhận Developer Mode; trên Windows, kiểm tra driver USB của Apple. Trên Android, cho phép Gỡ lỗi USB và kiểm tra `adb devices` có thiết bị đã cấp quyền. Nếu Mirrovex báo thiếu bộ giải mã, cài `ffmpeg` khi chạy từ mã nguồn hoặc dùng bản đóng gói đã kèm theo.
 
@@ -97,6 +97,6 @@ Build chéo cho Windows cần `rustup target add x86_64-pc-windows-gnu` và `bre
 cargo fmt --all --check && cargo clippy --workspace --all-targets && cargo test --workspace
 ```
 
-- Đẩy tag `v*` (ví dụ `v0.2.3`) để GitHub Actions tự build bản zip cho macOS và Windows.
+- Đẩy tag `v*` (ví dụ `v0.3.0`) để GitHub Actions tự build bản zip cho macOS và Windows.
 
 [AGPL-3.0](LICENSE) - Kryvanta - Mirrovex không liên quan tới Apple hay nhà phát triển game nào.

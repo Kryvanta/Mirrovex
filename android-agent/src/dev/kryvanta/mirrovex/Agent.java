@@ -57,7 +57,7 @@ public final class Agent {
     private DataOutputStream videoOut;
 
     private final Object captureLock = new Object();
-    private MediaCodec codec;
+    private volatile MediaCodec codec;
     private Surface encoderSurface;
     private VirtualDisplay virtualDisplay;
     private IBinder legacyDisplayToken;
@@ -422,6 +422,7 @@ public final class Agent {
     private void encodeLoop(MediaCodec mc) {
         MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
         byte[] codecConfig = null;
+        byte[] scratch = new byte[0];
         while (running && codec == mc) {
             int idx;
             try {
@@ -435,22 +436,27 @@ public final class Agent {
             try {
                 ByteBuffer buf = mc.getOutputBuffer(idx);
                 if (buf != null && info.size > 0) {
-                    byte[] data = new byte[info.size];
-                    buf.position(info.offset);
-                    buf.get(data);
-
                     boolean isConfig = (info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0;
                     boolean isKey = (info.flags & MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0;
+                    buf.position(info.offset);
                     if (isConfig) {
-                        codecConfig = data;
-                        sendVideoFrame(MSG_VIDEO_DATA, data);
+                        codecConfig = new byte[info.size];
+                        buf.get(codecConfig);
+                        sendVideoFrame(MSG_VIDEO_DATA, codecConfig, codecConfig.length);
                     } else if (isKey && codecConfig != null) {
-                        byte[] combined = new byte[codecConfig.length + data.length];
-                        System.arraycopy(codecConfig, 0, combined, 0, codecConfig.length);
-                        System.arraycopy(data, 0, combined, codecConfig.length, data.length);
-                        sendVideoFrame(MSG_VIDEO_DATA, combined);
+                        int total = codecConfig.length + info.size;
+                        if (scratch.length < total) {
+                            scratch = new byte[total];
+                        }
+                        System.arraycopy(codecConfig, 0, scratch, 0, codecConfig.length);
+                        buf.get(scratch, codecConfig.length, info.size);
+                        sendVideoFrame(MSG_VIDEO_DATA, scratch, total);
                     } else {
-                        sendVideoFrame(MSG_VIDEO_DATA, data);
+                        if (scratch.length < info.size) {
+                            scratch = new byte[info.size];
+                        }
+                        buf.get(scratch, 0, info.size);
+                        sendVideoFrame(MSG_VIDEO_DATA, scratch, info.size);
                     }
                 }
             } catch (IOException e) {
@@ -502,17 +508,18 @@ public final class Agent {
         payload.putInt(encW);
         payload.putInt(encH);
         payload.put((byte) (rotation & 0xFF));
-        sendVideoFrame(MSG_VIDEO_CONFIG, payload.array());
+        byte[] raw = payload.array();
+        sendVideoFrame(MSG_VIDEO_CONFIG, raw, raw.length);
     }
 
-    private void sendVideoFrame(int type, byte[] payload) throws IOException {
+    private void sendVideoFrame(int type, byte[] payload, int length) throws IOException {
         synchronized (videoWriteLock) {
             if (videoOut == null) {
                 return;
             }
             videoOut.writeByte(type);
-            videoOut.writeInt(payload.length);
-            videoOut.write(payload);
+            videoOut.writeInt(length);
+            videoOut.write(payload, 0, length);
             videoOut.flush();
         }
     }

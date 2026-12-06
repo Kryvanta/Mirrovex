@@ -1672,7 +1672,7 @@ dependencies = [
 
 [[package]]
 name = "mirrovex"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "eframe",
@@ -1699,7 +1699,7 @@ dependencies = [
 
 [[package]]
 name = "mv-device"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "idevice",
  "log",
@@ -1711,7 +1711,7 @@ dependencies = [
 
 [[package]]
 name = "mv-keymap"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "log",
  "mv-touch",
@@ -1721,7 +1721,7 @@ dependencies = [
 
 [[package]]
 name = "mv-touch"
-version = "0.3.0"
+version = "0.3.1"
 
 [[package]]
 name = "ndk"
@@ -2940,9 +2940,7 @@ dependencies = [
  "bytes",
  "libc",
  "mio",
- "parking_lot",
  "pin-project-lite",
- "signal-hook-registry",
  "socket2",
  "tokio-macros",
  "windows-sys 0.61.2",

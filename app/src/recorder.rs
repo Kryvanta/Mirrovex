@@ -11,6 +11,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use eframe::egui::ColorImage;
+use mv_device::has_annexb_nal;
 use mv_touch::Orientation;
 
 use crate::decoder;
@@ -54,7 +55,7 @@ impl Recorder {
             .arg(&path)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::null())
             .spawn()
             .context("cannot start ffmpeg for recording")?;
         let stdin = child.stdin.take();
@@ -154,7 +155,7 @@ pub fn save_screenshot_png(
     Ok(())
 }
 
-pub fn rotate_color_image(image: &ColorImage, orientation: Orientation) -> ColorImage {
+pub(crate) fn rotate_color_image(image: &ColorImage, orientation: Orientation) -> ColorImage {
     let [w, h] = image.size;
     if w == 0 || h == 0 || orientation == Orientation::Portrait {
         return image.clone();
@@ -224,29 +225,14 @@ fn utc_ymdhms(secs: u64) -> (i64, u32, u32, u32, u32, u32) {
     (year, m, d, hh, mm, ss)
 }
 
-fn has_annexb_nal(data: &[u8], pred: impl Fn(u8) -> bool) -> bool {
-    let mut i = 0;
-    while i + 3 < data.len() {
-        if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
-            if pred(data[i + 3]) {
-                return true;
-            }
-            i += 3;
-        } else {
-            i += 1;
-        }
-    }
-    false
-}
-
-pub fn has_keyframe(codec: decoder::Codec, data: &[u8]) -> bool {
+pub(crate) fn has_keyframe(codec: decoder::Codec, data: &[u8]) -> bool {
     match codec {
         decoder::Codec::Hevc => has_annexb_nal(data, |h| (16..=21).contains(&((h >> 1) & 0x3F))),
         decoder::Codec::H264 => has_annexb_nal(data, |h| (h & 0x1F) == 5),
     }
 }
 
-pub fn has_param_sets(codec: decoder::Codec, data: &[u8]) -> bool {
+pub(crate) fn has_param_sets(codec: decoder::Codec, data: &[u8]) -> bool {
     match codec {
         decoder::Codec::Hevc => has_annexb_nal(data, |h| (32..=34).contains(&((h >> 1) & 0x3F))),
         decoder::Codec::H264 => has_annexb_nal(data, |h| matches!(h & 0x1F, 7 | 8)),

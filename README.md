@@ -43,7 +43,7 @@
 
 New installs open with English controls. Choose **Settings > Language / Ngôn ngữ** to switch between English and Vietnamese. Existing saved settings keep Vietnamese until changed.
 
-For Android, choose **Android** in Settings. Android Engine 2.0 pushes a small rootless DEX agent (`mirrovex-agent.jar`) over ADB (`app_process` + `adb forward`) with nothing permanently installed, enabling 60 fps H.264 mirroring, auto-rotation, 5-finger multi-touch, Game mode, and Back / Home / Recents buttons. You can optionally enable **Allow ADB over Wi-Fi** and select a specific Android device in Settings. If an unusual ROM rejects the agent, Mirrovex automatically falls back to legacy ADB `screenrecord` and one-finger `input`.
+For Android, choose **Android** in Settings. Android Engine 2.0 pushes a small rootless DEX agent (`mirrovex-agent.jar`) over ADB (`app_process` + `adb forward`) with nothing permanently installed, enabling 60 fps H.264 mirroring, auto-rotation, 5-finger multi-touch, Game mode, and Back / Home / Recents buttons. You can optionally enable **Allow ADB over Wi-Fi**, **Prefer Root (su) for Agent & Wi-Fi ADB** (auto-falls back to shell `uid=2000` on startup errors), and **Enable Wi-Fi ADB** in Settings. If an unusual ROM rejects the agent, Mirrovex automatically falls back to legacy ADB `screenrecord` and one-finger `input`.
 
 If no picture appears, unlock the phone and check the USB cable. On iPhone, tap **Trust** and confirm Developer Mode; on Windows, check the Apple USB driver. On Android, allow USB debugging and verify that `adb devices` lists an authorized device. If Mirrovex reports a missing decoder, install `ffmpeg` for source builds or use a packaged release that includes it.
 
@@ -97,6 +97,6 @@ The Windows cross-build needs `rustup target add x86_64-pc-windows-gnu` and `bre
 cargo fmt --all --check && cargo clippy --workspace --all-targets && cargo test --workspace
 ```
 
-- Push a `v*` tag (for example `v0.2.3`) to build and publish macOS and Windows release zips via GitHub Actions.
+- Push a `v*` tag (for example `v0.3.0`) to build and publish macOS and Windows release zips via GitHub Actions.
 
 [AGPL-3.0](LICENSE) - Kryvanta - Mirrovex is not affiliated with Apple or any game developer.

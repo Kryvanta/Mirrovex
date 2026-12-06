@@ -11,7 +11,7 @@ use mv_keymap::{Control, MacroStep, Profile};
 const HIT: f32 = 18.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Slot {
+enum Slot {
     /// The key of a tap / hold / toggle control.
     Button(usize),
     /// Joystick direction: 0 up, 1 left, 2 down, 3 right.
@@ -28,7 +28,7 @@ pub enum Action {
 }
 
 pub struct Editor {
-    pub profile: Profile,
+    profile: Profile,
     language: Language,
     selected: Option<usize>,
     /// Waiting for the next key / mouse button for this slot.
@@ -82,21 +82,7 @@ fn kind_label(c: &Control, language: Language) -> &'static str {
 /// Folder for saved profiles: `%APPDATA%\Mirrovex\profiles`, `~/Library/Application Support/
 /// Mirrovex/profiles`, or `~/.config/mirrovex/profiles`.
 pub fn profiles_dir() -> PathBuf {
-    let base = if cfg!(windows) {
-        std::env::var_os("APPDATA")
-            .map(PathBuf::from)
-            .map(|p| p.join("Mirrovex"))
-    } else if cfg!(target_os = "macos") {
-        std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .map(|p| p.join("Library/Application Support/Mirrovex"))
-    } else {
-        std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-            .map(|p| p.join("mirrovex"))
-    };
-    base.unwrap_or_else(std::env::temp_dir).join("profiles")
+    mv_device::app_data_dir("profiles")
 }
 
 fn slug(name: &str) -> String {
@@ -180,37 +166,28 @@ pub fn delete_saved_profile(path: &Path) -> Result<(), String> {
         .map_err(|e| format!("cannot delete {}: {e}", canonical_file.display()))
 }
 
+fn js<T: serde::Serialize>(v: &T) -> Result<String, String> {
+    serde_json::to_string(v).map_err(|e| format!("profile JSON: {e}"))
+}
+
 fn serde_json_pretty(p: &Profile) -> Result<String, String> {
     // One control per line keeps hand edits easy.
     let mut out = String::from("{\n");
     let field = |k: &str, v: String| format!("  \"{k}\": {v},\n");
-    let js = |v: &dyn erased::Ser| v.json();
-    out += &field("name", js(&p.name));
+    out += &field("name", js(&p.name)?);
     if let Some(g) = &p.game {
-        out += &field("game", js(g));
+        out += &field("game", js(g)?);
     }
-    out += &field("toggle_key", js(&p.toggle_key));
+    out += &field("toggle_key", js(&p.toggle_key)?);
     out += "  \"controls\": [\n";
-    let lines: Vec<String> = p
-        .controls
-        .iter()
-        .map(|c| format!("    {}", js(c)))
-        .collect();
+    let mut lines = Vec::with_capacity(p.controls.len());
+    for c in &p.controls {
+        lines.push(format!("    {}", js(c)?));
+    }
     out += &lines.join(",\n");
     out += "\n  ]\n}\n";
     Profile::from_json(&out)?; // round-trip check
     Ok(out)
-}
-
-mod erased {
-    pub trait Ser {
-        fn json(&self) -> String;
-    }
-    impl<T: serde::Serialize> Ser for T {
-        fn json(&self) -> String {
-            serde_json::to_string(self).unwrap_or_default()
-        }
-    }
 }
 
 impl Editor {
@@ -276,7 +253,10 @@ impl Editor {
                     right,
                     ..
                 }),
-            ) => [up, left, down, right][d].clone(),
+            ) => [up, left, down, right]
+                .get(d)
+                .map(|s| (*s).clone())
+                .unwrap_or_default(),
             (Slot::JoyWalk(_), Some(Control::Joystick { walk_key, .. })) => {
                 walk_key.clone().unwrap_or_default()
             }
@@ -309,7 +289,9 @@ impl Editor {
                     ..
                 },
             ) => {
-                *[up, left, down, right].into_iter().nth(d).unwrap() = k;
+                if let Some(slot_key) = [up, left, down, right].into_iter().nth(d) {
+                    *slot_key = k;
+                }
             }
             (Slot::JoyWalk(_), Control::Joystick { walk_key, .. }) => {
                 *walk_key = (!k.is_empty()).then_some(k)
@@ -323,7 +305,7 @@ impl Editor {
 
     /// Give `slot` the key `name`. Whoever had that key gets this slot's old key (swap); a button
     /// left without a key is removed.
-    pub fn assign(&mut self, slot: Slot, name: &str) {
+    fn assign(&mut self, slot: Slot, name: &str) {
         if name == self.profile.toggle_key {
             self.message = Some((
                 false,
@@ -409,12 +391,7 @@ impl Editor {
                 button,
                 pressed: true,
                 ..
-            } if on_picture(*pos) => match button {
-                egui::PointerButton::Primary => Some("MouseLeft".to_string()),
-                egui::PointerButton::Secondary => Some("MouseRight".to_string()),
-                egui::PointerButton::Middle => Some("MouseMiddle".to_string()),
-                _ => None,
-            },
+            } if on_picture(*pos) => crate::app::mouse_button_name(*button).map(str::to_string),
             egui::Event::Key { .. } | egui::Event::Text(_) => return true,
             _ => None,
         };
@@ -601,7 +578,7 @@ impl Editor {
                 | Control::Macro { key, .. } => {
                     let waiting = self.capture == Some(Slot::Button(i));
                     let text = if waiting {
-                        "…".into()
+                        "...".into()
                     } else if key.is_empty() {
                         "?".into()
                     } else {
@@ -631,14 +608,14 @@ impl Editor {
         } else if self.capture.is_some() {
             tr(
                 self.language,
-                "Press a key or mouse button on the picture · Esc to cancel",
-                "Bấm phím hoặc nút chuột (trên hình) để gán · Esc để huỷ",
+                "Press a key or mouse button on the picture - Esc to cancel",
+                "Bấm phím hoặc nút chuột (trên hình) để gán - Esc để huỷ",
             )
         } else {
             tr(
                 self.language,
-                "Empty space: add · Drag: move · Button: edit",
-                "Click chỗ trống: thêm nút · Kéo: di chuyển · Click nút: chọn để sửa",
+                "Empty space: add - Drag: move - Button: edit",
+                "Click chỗ trống: thêm nút - Kéo: di chuyển - Click nút: chọn để sửa",
             )
         };
         let g = painter.layout_no_wrap(hint.into(), FontId::proportional(14.0), Color32::WHITE);
@@ -678,7 +655,7 @@ impl Editor {
             ui.label(label);
             let k = self.get(slot);
             let text = if self.capture == Some(slot) {
-                tr(lang, "Press a key...", "Bấm phím…").to_string()
+                tr(lang, "Press a key...", "Bấm phím...").to_string()
             } else if k.is_empty() {
                 tr(lang, "(none)", "(chưa có)").to_string()
             } else {
@@ -915,13 +892,13 @@ impl Editor {
                         .on_hover_text(tr(
                             lang,
                             "Press key to tap once",
-                            "Bấm phím = chạm 1 cái (nhảy, nạp đạn, …)",
+                            "Bấm phím = chạm 1 cái (nhảy, nạp đạn, ...)",
                         ));
                     ui.selectable_value(&mut kind, 1, tr(lang, "Hold", "Giữ"))
                         .on_hover_text(tr(
                             lang,
                             "Hold key to keep finger down",
-                            "Giữ phím = giữ ngón (bắn, chạy, …)",
+                            "Giữ phím = giữ ngón (bắn, chạy, ...)",
                         ));
                     ui.selectable_value(&mut kind, 2, tr(lang, "Toggle", "Bật/tắt"))
                         .on_hover_text(tr(
@@ -978,10 +955,11 @@ impl Editor {
                         self.dirty = true;
                     }
                     if steps.len() < 32
+                        && let Some(last_pos) = steps.last().map(|s| s.pos)
                         && ui.button(tr(lang, "+ Tap step", "+ Bước chạm")).clicked()
                     {
                         steps.push(MacroStep {
-                            pos: steps.last().unwrap().pos,
+                            pos: last_pos,
                             delay_ms: 100,
                         });
                         self.dirty = true;

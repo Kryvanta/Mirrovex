@@ -9,9 +9,10 @@
 
 use std::{
     io::{BufRead, BufReader, Read, Write},
-    net::{TcpListener, TcpStream},
+    net::{SocketAddr, TcpListener, TcpStream},
     path::PathBuf,
     process::{Child, Command, Stdio},
+    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
 
@@ -30,13 +31,14 @@ const CMD_TOUCH_FRAME: u8 = 1;
 const CMD_KEY_EVENT: u8 = 2;
 
 const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
+static SOCKET_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AndroidDevice {
     pub serial: String,
     pub model: Option<String>,
     pub is_wifi: bool,
-    pub state: String,
+    state: String,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -44,15 +46,16 @@ pub struct AndroidConfig {
     pub max_height: Option<u32>,
     pub include_wifi: bool,
     pub selected_serial: Option<String>,
+    pub use_root: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct VideoConfig {
-    pub logical_width: u32,
-    pub logical_height: u32,
-    pub enc_width: u32,
-    pub enc_height: u32,
-    pub rotation: u8,
+struct VideoConfig {
+    logical_width: u32,
+    logical_height: u32,
+    enc_width: u32,
+    enc_height: u32,
+    rotation: u8,
 }
 
 impl VideoConfig {
@@ -130,14 +133,7 @@ fn adb_path() -> PathBuf {
 }
 
 fn adb() -> Command {
-    #[allow(unused_mut)]
-    let mut cmd = Command::new(adb_path());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
-    cmd
+    crate::decoder::no_window_command(adb_path())
 }
 
 fn output(args: &[&str]) -> Result<String, String> {
@@ -155,7 +151,7 @@ fn output(args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-fn is_wifi_serial(serial: &str) -> bool {
+pub(crate) fn is_wifi_serial(serial: &str) -> bool {
     serial.contains(':') || serial.contains("._adb")
 }
 
@@ -210,6 +206,43 @@ pub fn forward_olyvexis(serial: Option<&str>, port: u16) -> Result<String, Strin
     let spec = format!("tcp:{port}");
     output(&["-s", &target, "forward", &spec, &spec])?;
     Ok(olyvexis_url(port))
+}
+
+fn is_uid_zero_output(out: &str) -> bool {
+    out.contains("uid=0")
+}
+
+/// Checks whether the connected device exposes `su` root shell (`uid=0`) for this ADB session.
+fn probe_root(serial: &str) -> bool {
+    output(&["-s", serial, "shell", "su", "-c", "id"])
+        .map(|s| is_uid_zero_output(&s))
+        .unwrap_or(false)
+}
+
+/// Enables ADB over TCP/IP on [port], preferring `su` setprop/adbd restart when Root is enabled
+/// and falling back to standard `adb tcpip <port>` otherwise.
+pub fn enable_wifi_adb(serial: &str, port: u16, use_root: bool) -> Result<String, String> {
+    if use_root && probe_root(serial) {
+        let su_cmd =
+            format!("su -c 'setprop service.adb.tcp.port {port} && stop adbd && start adbd'");
+        if output(&["-s", serial, "shell", &su_cmd]).is_ok() {
+            return Ok(format!("ADB TCP enabled on port {port} via Root"));
+        }
+    }
+    let port_str = port.to_string();
+    output(&["-s", serial, "tcpip", &port_str])?;
+    Ok(format!("ADB TCP enabled on port {port}"))
+}
+
+fn build_agent_command(socket_name: &str, max_size: u32, bitrate: u32, use_root: bool) -> String {
+    let base = format!(
+        "CLASSPATH={AGENT_REMOTE_PATH} app_process / dev.kryvanta.mirrovex.Agent {socket_name} {max_size} {bitrate} 60"
+    );
+    if use_root {
+        format!("su -c '{base}'")
+    } else {
+        base
+    }
 }
 
 pub fn list_devices(include_wifi: bool) -> Result<Vec<AndroidDevice>, String> {
@@ -371,15 +404,12 @@ fn connect_with_retry(
     child: &mut Child,
     deadline: Instant,
 ) -> Result<TcpStream, String> {
-    let addr = format!("127.0.0.1:{port}");
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
     loop {
         if let Ok(Some(status)) = child.try_wait() {
             return Err(format!("android agent exited early ({status})"));
         }
-        match TcpStream::connect_timeout(
-            &addr.parse().expect("valid localhost socket"),
-            Duration::from_millis(200),
-        ) {
+        match TcpStream::connect_timeout(&addr, Duration::from_millis(200)) {
             Ok(stream) => {
                 let _ = stream.set_nodelay(true);
                 return Ok(stream);
@@ -436,9 +466,30 @@ enum AgentError {
 }
 
 fn session_agent(io: &mut DeviceIo, serial: &str, cfg: &AndroidConfig) -> Result<(), AgentError> {
+    if cfg.use_root && probe_root(serial) {
+        match session_agent_inner(io, serial, cfg, true) {
+            Ok(res) => return Ok(res),
+            Err(AgentError::Fatal(msg)) => return Err(AgentError::Fatal(msg)),
+            Err(AgentError::Startup(reason)) => {
+                log::warn!(
+                    "Root android-agent startup failed ({reason}); falling back to non-root shell agent"
+                );
+            }
+        }
+    }
+    session_agent_inner(io, serial, cfg, false)
+}
+
+fn session_agent_inner(
+    io: &mut DeviceIo,
+    serial: &str,
+    cfg: &AndroidConfig,
+    use_root: bool,
+) -> Result<(), AgentError> {
     ensure_agent_pushed(serial).map_err(AgentError::Startup)?;
     let port = pick_unused_port().map_err(AgentError::Startup)?;
-    let socket_name = format!("mirrovex_{}", std::process::id());
+    let seq = SOCKET_SEQ.fetch_add(1, Ordering::Relaxed);
+    let socket_name = format!("mirrovex_{}_{}", std::process::id(), seq);
     let tcp_spec = format!("tcp:{port}");
     let abs_spec = format!("localabstract:{socket_name}");
     output(&["-s", serial, "forward", &tcp_spec, &abs_spec]).map_err(AgentError::Startup)?;
@@ -447,11 +498,9 @@ fn session_agent(io: &mut DeviceIo, serial: &str, cfg: &AndroidConfig) -> Result
         port,
     };
 
-    let max_size = cfg.max_height.unwrap_or(0).to_string();
-    let bitrate = bitrate_for_max_height(cfg.max_height).to_string();
-    let agent_cmd = format!(
-        "CLASSPATH={AGENT_REMOTE_PATH} app_process / dev.kryvanta.mirrovex.Agent {socket_name} {max_size} {bitrate} 60"
-    );
+    let max_size = cfg.max_height.unwrap_or(0);
+    let bitrate = bitrate_for_max_height(cfg.max_height);
+    let agent_cmd = build_agent_command(&socket_name, max_size, bitrate, use_root);
     let mut child = ChildGuard(
         adb()
             .args(["-s", serial, "shell", &agent_cmd])
@@ -541,7 +590,8 @@ fn session_agent(io: &mut DeviceIo, serial: &str, cfg: &AndroidConfig) -> Result
     );
 
     let video_tx = io.video.clone();
-    let reader = std::thread::Builder::new()
+    let (done_tx, mut done_rx) = tokio::sync::oneshot::channel::<()>();
+    std::thread::Builder::new()
         .name("android-video".into())
         .spawn(move || {
             let mut last_cfg = Some(initial_cfg);
@@ -569,6 +619,7 @@ fn session_agent(io: &mut DeviceIo, serial: &str, cfg: &AndroidConfig) -> Result
                     _ => {}
                 }
             }
+            let _ = done_tx.send(());
         })
         .map_err(|e| AgentError::Startup(format!("cannot spawn video reader: {e}")))?;
 
@@ -581,36 +632,43 @@ fn session_agent(io: &mut DeviceIo, serial: &str, cfg: &AndroidConfig) -> Result
         },
     });
 
-    loop {
-        if reader.is_finished() {
-            return Err(AgentError::Fatal("Android screen stream ended".into()));
-        }
-        while let Ok(button) = io.buttons.try_recv() {
-            let bytes = encode_key_event(button);
-            control_stream
-                .write_all(&bytes)
-                .and_then(|_| control_stream.flush())
-                .map_err(|e| AgentError::Fatal(format!("android control write failed: {e}")))?;
-        }
-        match io.touches.try_recv() {
-            Ok(mut frame) => loop {
-                let (to_send, stashed) = coalesce_pending_touch(frame, &mut io.touches);
-                let bytes = encode_touch_frame(&to_send);
-                control_stream
-                    .write_all(&bytes)
-                    .and_then(|_| control_stream.flush())
-                    .map_err(|e| AgentError::Fatal(format!("android touch write failed: {e}")))?;
-                match stashed {
-                    Some(next) => frame = next,
-                    None => break,
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .map_err(|e| AgentError::Fatal(format!("control loop runtime failed: {e}")))?;
+    rt.block_on(async {
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut done_rx => {
+                    return Err(AgentError::Fatal("Android screen stream ended".into()));
                 }
-            },
-            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
-                std::thread::sleep(Duration::from_millis(5));
+                btn = io.buttons.recv() => {
+                    let Some(button) = btn else { return Ok(()) };
+                    let bytes = encode_key_event(button);
+                    control_stream
+                        .write_all(&bytes)
+                        .and_then(|_| control_stream.flush())
+                        .map_err(|e| AgentError::Fatal(format!("android control write failed: {e}")))?;
+                }
+                touch = io.touches.recv() => {
+                    let Some(mut frame) = touch else { return Ok(()) };
+                    loop {
+                        let (to_send, stashed) = coalesce_pending_touch(frame, &mut io.touches);
+                        let bytes = encode_touch_frame(&to_send);
+                        control_stream
+                            .write_all(&bytes)
+                            .and_then(|_| control_stream.flush())
+                            .map_err(|e| AgentError::Fatal(format!("android touch write failed: {e}")))?;
+                        match stashed {
+                            Some(next) => frame = next,
+                            None => break,
+                        }
+                    }
+                }
             }
-            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => return Ok(()),
         }
-    }
+    })
 }
 
 // ------------------------------------------------------------------ legacy fallback
@@ -908,5 +966,22 @@ mod tests {
     fn olyvexis_forward_url_format() {
         assert_eq!(olyvexis_url(OLYVEXIS_DEFAULT_PORT), "http://127.0.0.1:8765");
         assert_eq!(olyvexis_url(9000), "http://127.0.0.1:9000");
+    }
+
+    #[test]
+    fn builds_non_root_and_root_agent_commands_and_parses_id() {
+        assert!(is_uid_zero_output(
+            "uid=0(root) gid=0(root) context=u:r:ksu:s0"
+        ));
+        assert!(!is_uid_zero_output("uid=2000(shell) gid=2000(shell)"));
+
+        let non_root = build_agent_command("mirrovex_1", 1080, 12_000_000, false);
+        assert!(non_root.starts_with("CLASSPATH=/data/local/tmp/mirrovex-agent.jar app_process"));
+        assert!(!non_root.starts_with("su -c"));
+
+        let root_cmd = build_agent_command("mirrovex_1", 1080, 12_000_000, true);
+        assert!(
+            root_cmd.starts_with("su -c 'CLASSPATH=/data/local/tmp/mirrovex-agent.jar app_process")
+        );
     }
 }
