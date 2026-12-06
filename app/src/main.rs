@@ -26,6 +26,8 @@ fn system_font() -> Option<Vec<u8>> {
         ]
     } else if cfg!(target_os = "macos") {
         &[
+            "/System/Library/Fonts/SFNS.ttf",
+            "/System/Library/Fonts/HelveticaNeue.ttc",
             "/System/Library/Fonts/Supplemental/Arial.ttf",
             "/Library/Fonts/Arial Unicode.ttf",
         ]
@@ -33,6 +35,14 @@ fn system_font() -> Option<Vec<u8>> {
         &["/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"]
     };
     candidates.iter().find_map(|p| std::fs::read(p).ok())
+}
+
+fn mono_font() -> Option<Vec<u8>> {
+    if cfg!(target_os = "macos") {
+        std::fs::read("/System/Library/Fonts/SFNSMono.ttf").ok()
+    } else {
+        None
+    }
 }
 
 // Pure Dark tokens shared with Trilith, Olyvexis, iDesk and Vexlin.
@@ -105,6 +115,17 @@ fn setup_style(ctx: &egui::Context) {
                 .or_default()
                 .insert(0, "system".into());
         }
+    }
+    if let Some(bytes) = mono_font() {
+        fonts.font_data.insert(
+            "system_mono".into(),
+            Arc::new(egui::FontData::from_owned(bytes)),
+        );
+        fonts
+            .families
+            .entry(egui::FontFamily::Monospace)
+            .or_default()
+            .insert(0, "system_mono".into());
     }
     ctx.set_fonts(fonts);
     ctx.set_visuals(pure_dark());

@@ -73,17 +73,10 @@ impl StatusSource {
             Self::Starting => tr(language, "Starting...", "Đang khởi động…").into(),
             Self::Looking => tr(language, "Looking for phone...", "Đang tìm điện thoại...").into(),
             Self::Device(s) => translate_status(s, language),
-            Self::Connected { kind, udid } => {
-                let name = match kind {
-                    DeviceKind::Iphone => "iPhone",
-                    DeviceKind::Android => "Android",
-                };
-                format!(
-                    "{} {name} {}",
-                    tr(language, "Connected to", "Đã kết nối"),
-                    &udid[..udid.len().min(8)]
-                )
-            }
+            Self::Connected { kind, .. } => match kind {
+                DeviceKind::Iphone => "iPhone (USB)".into(),
+                DeviceKind::Android => "Android (ADB)".into(),
+            },
             Self::Retrying(s) => format!(
                 "{}: {}",
                 translate_status(s, language),
@@ -241,6 +234,27 @@ pub struct MirrovexApp {
     show_log: bool,
     /// Keymap editor open (picture clicks edit the layout instead of touching the phone).
     editor: Option<editor::Editor>,
+}
+
+fn list_saved_profiles() -> Vec<(String, String)> {
+    let Ok(entries) = std::fs::read_dir(editor::profiles_dir()) else {
+        return Vec::new();
+    };
+    let mut items = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(json) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        if let Ok(profile) = Profile::from_json(&json) {
+            items.push((profile.name, path.display().to_string()));
+        }
+    }
+    items.sort_by_key(|a| a.0.to_lowercase());
+    items
 }
 
 fn load_profile(path: Option<&str>, language: Language) -> Result<Profile, String> {
@@ -703,7 +717,10 @@ impl MirrovexApp {
                 };
                 let (r, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
                 ui.painter().circle_filled(r.center(), 5.0, dot);
-                ui.label(RichText::new(text).strong());
+                let status_label = ui.label(RichText::new(text).strong());
+                if let StatusSource::Connected { udid, .. } = &self.status_source {
+                    status_label.on_hover_text(format!("ID: {udid}"));
+                }
                 if self.ready {
                     let ms = self
                         .decode_ms
@@ -718,7 +735,40 @@ impl MirrovexApp {
                     ui.label(RichText::new(stats).weak());
                 }
 
-                ui.toggle_value(&mut self.show_log, tr(lang, "Log", "Nhật ký"));
+                let mut next_profile: Option<Option<String>> = None;
+                let saved_profiles = list_saved_profiles();
+                egui::ComboBox::from_id_salt("toolbar_profile")
+                    .selected_text(&self.engine.profile().name)
+                    .width(150.0)
+                    .show_ui(ui, |ui| {
+                        let is_default = self.settings.profile_path.is_none();
+                        if ui
+                            .selectable_label(
+                                is_default,
+                                tr(lang, "Free Fire (Default)", "Free Fire (Mặc định)"),
+                            )
+                            .clicked()
+                        {
+                            next_profile = Some(None);
+                        }
+                        for (name, path) in &saved_profiles {
+                            let active =
+                                self.settings.profile_path.as_deref() == Some(path.as_str());
+                            if ui.selectable_label(active, name).clicked() {
+                                next_profile = Some(Some(path.clone()));
+                            }
+                        }
+                    });
+                if let Some(p) = next_profile {
+                    self.apply_profile(p);
+                }
+
+                if self.status_is_error || self.fatal.is_some() {
+                    ui.toggle_value(
+                        &mut self.show_log,
+                        RichText::new(tr(lang, "Log", "Nhật ký")).color(crate::WARN),
+                    );
+                }
                 ui.toggle_value(&mut self.show_settings, tr(lang, "Settings", "Cài đặt"));
                 let editing = self.editor.is_some();
                 if ui
@@ -903,6 +953,8 @@ impl MirrovexApp {
                     ui.end_row();
                 }
             });
+            ui.add_space(8.0);
+            ui.checkbox(&mut self.show_log, tr(lang, "Show diagnostic log", "Hiện nhật ký chẩn đoán"));
         });
         self.show_settings = open;
     }
@@ -1131,56 +1183,44 @@ impl MirrovexApp {
             });
     }
 
-    fn waiting_screen(&self, ui: &mut egui::Ui, avail: Rect) {
+    fn waiting_screen(&mut self, ui: &mut egui::Ui, avail: Rect) {
+        let lang = self.settings.language;
+        let device = self.device_running;
+        let status_text = self.status.clone();
         ui.allocate_new_ui(egui::UiBuilder::new().max_rect(avail.shrink(40.0)), |ui| {
             ui.vertical_centered(|ui| {
-                ui.add_space(avail.height() * 0.18);
+                ui.add_space((avail.height() * 0.14).max(12.0));
                 ui.spinner();
                 ui.add_space(8.0);
-                ui.label(RichText::new(&self.status).size(18.0));
+                ui.label(RichText::new(&status_text).size(18.0));
                 ui.add_space(16.0);
-                ui.label(
-                    RichText::new(tr(self.settings.language, "You need:", "Cần có:")).strong(),
-                );
-                let requirements = if self.device_running == DeviceKind::Android {
-                    [
-                        tr(
-                            self.settings.language,
-                            "USB cable to the computer",
-                            "Cáp USB vào máy tính",
-                        ),
-                        tr(
-                            self.settings.language,
-                            "Unlock phone and enable USB debugging",
-                            "Mở khoá điện thoại và bật Gỡ lỗi USB",
-                        ),
-                    ]
-                } else {
-                    [
-                        tr(
-                            self.settings.language,
-                            "Connect a USB cable to the computer",
-                            "Cắm cáp USB vào máy tính",
-                        ),
-                        tr(
-                            self.settings.language,
-                            "Unlock iPhone and tap Trust",
-                            "Mở khoá iPhone và bấm Tin cậy",
-                        ),
-                    ]
-                };
-                for line in requirements {
-                    ui.label(line);
-                }
+                let steps = setup_steps(device, lang);
+                egui::Frame::new()
+                    .fill(crate::RAISED)
+                    .corner_radius(crate::R_CARD)
+                    .inner_margin(18.0)
+                    .show(ui, |ui| {
+                        ui.set_max_width(480.0);
+                        ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                            ui.label(
+                                RichText::new(tr(lang, "First-time setup:", "Hướng dẫn kết nối:"))
+                                    .strong(),
+                            );
+                            ui.add_space(6.0);
+                            for step in steps {
+                                ui.label(step);
+                            }
+                        });
+                    });
                 if cfg!(windows)
-                    && self.device_running == DeviceKind::Iphone
-                    && (self.status.contains("driver USB iPhone")
-                        || self.status.contains("iPhone USB driver"))
+                    && device == DeviceKind::Iphone
+                    && (status_text.contains("driver USB iPhone")
+                        || status_text.contains("iPhone USB driver"))
                 {
                     ui.add_space(10.0);
                     if ui
                         .button(tr(
-                            self.settings.language,
+                            lang,
                             "Install iPhone USB driver",
                             "Cài driver USB iPhone",
                         ))
@@ -1189,21 +1229,26 @@ impl MirrovexApp {
                         spawn_winget_install(&["--id", "9NP83LWLPZ9K", "--source", "msstore"]);
                     }
                 } else if cfg!(windows)
-                    && self.device_running == DeviceKind::Android
-                    && (self.status.contains("cài ADB") || self.status.contains("Install ADB"))
+                    && device == DeviceKind::Android
+                    && (status_text.contains("cài ADB") || status_text.contains("Install ADB"))
                 {
                     ui.add_space(10.0);
                     if ui
-                        .button(tr(
-                            self.settings.language,
-                            "Install ADB (Android)",
-                            "Cài ADB (Android)",
-                        ))
+                        .button(tr(lang, "Install ADB (Android)", "Cài ADB (Android)"))
                         .clicked()
                     {
                         spawn_winget_install(&["--id", "Google.PlatformTools"]);
                     }
                 }
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if ui.button(tr(lang, "Open Settings", "Mở Cài đặt")).clicked() {
+                        self.show_settings = true;
+                    }
+                    if ui.button(tr(lang, "Show Log", "Xem Nhật ký")).clicked() {
+                        self.show_log = !self.show_log;
+                    }
+                });
             });
         });
     }
@@ -1545,6 +1590,39 @@ impl eframe::App for MirrovexApp {
     }
 }
 
+fn setup_steps(kind: DeviceKind, lang: Language) -> Vec<&'static str> {
+    let mut steps = match (kind, lang) {
+        (DeviceKind::Iphone, Language::English) => vec![
+            "1. Turn on Developer Mode: Settings > Privacy & Security > Developer Mode.",
+            "2. Connect a USB cable, unlock iPhone, and tap Trust.",
+            "3. Keep internet on for first run to download Apple's Developer Disk Image.",
+        ],
+        (DeviceKind::Iphone, Language::Vietnamese) => vec![
+            "1. Bật Chế độ nhà phát triển: Cài đặt > Quyền riêng tư & Bảo mật > Chế độ nhà phát triển.",
+            "2. Cắm cáp USB, mở khóa iPhone và bấm Tin cậy.",
+            "3. Giữ kết nối mạng lần đầu để tự tải Developer Disk Image.",
+        ],
+        (DeviceKind::Android, Language::English) => vec![
+            "1. Enable USB Debugging in Developer Options on your phone.",
+            "2. Connect a USB cable, unlock the phone, and allow USB debugging.",
+            "3. Android uses ADB one-finger mode (no multi-touch or game mode).",
+        ],
+        (DeviceKind::Android, Language::Vietnamese) => vec![
+            "1. Bật Gỡ lỗi USB trong Tùy chọn nhà phát triển trên điện thoại.",
+            "2. Cắm cáp USB, mở khóa điện thoại và cho phép Gỡ lỗi USB.",
+            "3. Android dùng chế độ ADB một ngón (không có đa điểm hay chế độ game).",
+        ],
+    };
+    if cfg!(windows) && kind == DeviceKind::Iphone {
+        steps.push(tr(
+            lang,
+            "4. Install the Apple Devices app (or iTunes) for the USB driver.",
+            "4. Cài ứng dụng Apple Devices (hoặc iTunes) để có driver USB.",
+        ));
+    }
+    steps
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1606,14 +1684,14 @@ mod tests {
             kind: DeviceKind::Iphone,
             udid: "123456789".into(),
         };
-        assert_eq!(
-            ready.text(Language::English),
-            "Connected to iPhone 12345678"
-        );
-        assert_eq!(
-            ready.text(Language::Vietnamese),
-            "Đã kết nối iPhone 12345678"
-        );
+        assert_eq!(ready.text(Language::English), "iPhone (USB)");
+        assert_eq!(ready.text(Language::Vietnamese), "iPhone (USB)");
+        let ready_android = StatusSource::Connected {
+            kind: DeviceKind::Android,
+            udid: "R5CW70".into(),
+        };
+        assert_eq!(ready_android.text(Language::English), "Android (ADB)");
+        assert_eq!(ready_android.text(Language::Vietnamese), "Android (ADB)");
     }
 
     #[test]
@@ -1634,5 +1712,24 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn setup_steps_cover_iphone_and_android_in_both_languages() {
+        let iphone_en = setup_steps(DeviceKind::Iphone, Language::English).join(" ");
+        assert!(iphone_en.contains("Developer Mode"));
+        assert!(iphone_en.contains("Developer Disk Image"));
+
+        let iphone_vi = setup_steps(DeviceKind::Iphone, Language::Vietnamese).join(" ");
+        assert!(iphone_vi.contains("Chế độ nhà phát triển"));
+        assert!(iphone_vi.contains("Developer Disk Image"));
+
+        let android_en = setup_steps(DeviceKind::Android, Language::English).join(" ");
+        assert!(android_en.contains("USB Debugging"));
+        assert!(android_en.contains("ADB"));
+
+        let android_vi = setup_steps(DeviceKind::Android, Language::Vietnamese).join(" ");
+        assert!(android_vi.contains("Gỡ lỗi USB"));
+        assert!(android_vi.contains("ADB"));
     }
 }

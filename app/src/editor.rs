@@ -596,7 +596,13 @@ impl Editor {
         painter.rect_filled(
             r,
             CornerRadius::same(crate::R_SMALL),
-            Color32::from_rgba_unmultiplied(10, 132, 255, 220),
+            Color32::from_rgba_unmultiplied(20, 20, 24, 215),
+        );
+        painter.rect_stroke(
+            r,
+            CornerRadius::same(crate::R_SMALL),
+            Stroke::new(1.0_f32, crate::HAIRLINE),
+            egui::StrokeKind::Inside,
         );
         painter.galley(r.center() - g.size() / 2.0, g, Color32::WHITE);
     }
@@ -911,7 +917,7 @@ impl Editor {
         ui.separator();
         ui.label(RichText::new(tr(lang, "All buttons", "Tất cả nút")).strong());
         egui::ScrollArea::vertical()
-            .max_height(220.0)
+            .auto_shrink([false, false])
             .show(ui, |ui| {
                 for i in 0..self.profile.controls.len() {
                     let c = &self.profile.controls[i];

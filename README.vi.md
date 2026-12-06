@@ -6,6 +6,17 @@
 
 > **Thử nghiệm.** Mirrovex cần **iOS 27+** và bật Developer Mode. App dùng dịch vụ màn hình và cảm ứng mà iOS 27 cung cấp qua USB, nên không cài gì lên iPhone và không cần jailbreak. Đã thử với iPhone 16 Pro trên macOS; bản Windows vẫn đang được kiểm thử.
 
+| Trình sửa phím | Phản chiếu qua USB |
+| --- | --- |
+| ![Trình sửa phím Mirrovex trên game](docs/screenshots/key-editor.jpg) | ![Phản chiếu iPhone 60 fps qua USB trên Mirrovex](docs/screenshots/gameplay.jpg) |
+
+## Bắt đầu nhanh (iPhone)
+
+1. Bật **Chế độ nhà phát triển** trên iPhone (`Cài đặt > Quyền riêng tư & Bảo mật > Chế độ nhà phát triển`) và khởi động lại nếu được hỏi.
+2. Cắm cáp USB, mở khóa iPhone và bấm **Tin cậy**.
+3. Giữ kết nối mạng ở lần mở đầu tiên để Mirrovex tự tải và ký Developer Disk Image (DDI). Trên Windows, cài ứng dụng **Apple Devices** (hoặc iTunes) để có driver USB.
+4. Nhấn `` ` `` để bật/tắt **Chế độ game**, hoặc bấm **Sửa phím** để chỉnh nút, joystick, camera và macro.
+
 ## Tính năng
 
 - **Phản chiếu**: luồng HEVC tới 60 fps, giải mã phần cứng (VideoToolbox / D3D11VA), các mức độ nét Nhanh / Thấp / Vừa / Gốc, tự xoay theo iPhone. Mức Nhanh ưu tiên tốc độ; các mức Thấp và Vừa dùng bộ lọc thu nhỏ sắc nét hơn.

@@ -6,6 +6,17 @@
 
 > **Experimental.** Mirrovex needs **iOS 27+** with Developer Mode on. It uses the screen and touch services iOS 27 provides over USB, so nothing is installed on the iPhone and no jailbreak is needed. Tested with an iPhone 16 Pro on macOS; Windows builds are still being tested.
 
+| Key mapping editor | USB mirroring |
+| --- | --- |
+| ![Mirrovex key mapping editor over live game](docs/screenshots/key-editor.jpg) | ![Mirrovex 60 fps iPhone USB mirroring](docs/screenshots/gameplay.jpg) |
+
+## Quick start (iPhone)
+
+1. Turn on **Developer Mode** on your iPhone (`Settings > Privacy & Security > Developer Mode`) and restart if prompted.
+2. Connect the iPhone by USB, unlock it, and tap **Trust**.
+3. Keep internet on for the first launch so Mirrovex can fetch and sign Apple's Developer Disk Image (DDI). On Windows, install **Apple Devices** (or iTunes) for the USB driver.
+4. Press `` ` `` to toggle **Game mode**, or click **Edit keys** to customize buttons, joystick, camera, and macros.
+
 ## Features
 
 - **Mirroring**: HEVC stream at up to 60 fps, hardware-decoded (VideoToolbox / D3D11VA), Fast / Low / Medium / Native quality, follows the iPhone's rotation. Fast favors speed; Low and Medium use a sharper downscaling filter.
