@@ -1,7 +1,7 @@
 //! Keymap editor: place, move and re-key the profile's controls directly on the live picture,
 //! then save the profile as JSON in the user's settings folder.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::app::{Language, tr};
 use eframe::egui::{self, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Stroke, Vec2};
@@ -17,6 +17,8 @@ pub enum Slot {
     /// Joystick direction: 0 up, 1 left, 2 down, 3 right.
     Joy(usize, usize),
     JoyWalk(usize),
+    /// Optional ADS (aim-down-sights) key on a Camera control; may share a key with another control.
+    CamAds(usize),
 }
 
 pub enum Action {
@@ -128,15 +130,54 @@ pub fn save_profile(p: &Profile, language: Language) -> Result<PathBuf, String> 
         )
     })?;
     let path = dir.join(format!("{}.json", slug(&p.name)));
+    export_profile(p, &path, language)?;
+    Ok(path)
+}
+
+/// Write a profile as pretty JSON to an arbitrary destination file.
+pub fn export_profile(p: &Profile, dest: &Path, language: Language) -> Result<(), String> {
+    p.validate()?;
     let json = serde_json_pretty(p)?;
-    std::fs::write(&path, json).map_err(|e| {
+    std::fs::write(dest, json).map_err(|e| {
         format!(
             "{} {}: {e}",
             tr(language, "Could not write", "Không ghi được"),
-            path.display()
+            dest.display()
         )
-    })?;
-    Ok(path)
+    })
+}
+
+/// Duplicate a profile into `profiles_dir()` with a unique name and return the saved path.
+pub fn duplicate_profile(p: &Profile, language: Language) -> Result<PathBuf, String> {
+    let mut copy = p.clone();
+    let dir = profiles_dir();
+    let mut idx = 1u32;
+    loop {
+        let candidate_name = if idx == 1 {
+            format!("{} (Copy)", p.name)
+        } else {
+            format!("{} (Copy {idx})", p.name)
+        };
+        let candidate_path = dir.join(format!("{}.json", slug(&candidate_name)));
+        if !candidate_path.exists() {
+            copy.name = candidate_name;
+            return save_profile(&copy, language);
+        }
+        idx += 1;
+    }
+}
+
+/// Delete a custom saved profile only if it resides inside [`profiles_dir`].
+pub fn delete_saved_profile(path: &Path) -> Result<(), String> {
+    let dir = profiles_dir();
+    let canonical_dir = std::fs::canonicalize(&dir).unwrap_or(dir);
+    let canonical_file = std::fs::canonicalize(path)
+        .map_err(|e| format!("cannot locate {}: {e}", path.display()))?;
+    if !canonical_file.starts_with(&canonical_dir) {
+        return Err("refusing to delete profile outside profiles directory".into());
+    }
+    std::fs::remove_file(&canonical_file)
+        .map_err(|e| format!("cannot delete {}: {e}", canonical_file.display()))
 }
 
 fn serde_json_pretty(p: &Profile) -> Result<String, String> {
@@ -239,6 +280,9 @@ impl Editor {
             (Slot::JoyWalk(_), Some(Control::Joystick { walk_key, .. })) => {
                 walk_key.clone().unwrap_or_default()
             }
+            (Slot::CamAds(_), Some(Control::Camera { ads_key, .. })) => {
+                ads_key.clone().unwrap_or_default()
+            }
             _ => String::new(),
         }
     }
@@ -270,6 +314,9 @@ impl Editor {
             (Slot::JoyWalk(_), Control::Joystick { walk_key, .. }) => {
                 *walk_key = (!k.is_empty()).then_some(k)
             }
+            (Slot::CamAds(_), Control::Camera { ads_key, .. }) => {
+                *ads_key = (!k.is_empty()).then_some(k)
+            }
             _ => {}
         }
     }
@@ -290,6 +337,12 @@ impl Editor {
                     )
                 ),
             ));
+            return;
+        }
+        if matches!(slot, Slot::CamAds(_)) {
+            self.set(slot, name.to_string());
+            self.dirty = true;
+            self.message = None;
             return;
         }
         let old = self.get(slot);
@@ -729,6 +782,8 @@ impl Editor {
                     anchor: [0.6, 0.42],
                     region: [0.32, 0.08, 0.96, 0.92],
                     sensitivity: [0.0004, 0.0004],
+                    ads_key: None,
+                    ads_scale: 0.65,
                 });
                 self.selected = Some(self.profile.controls.len() - 1);
                 self.dirty = true;
@@ -805,8 +860,45 @@ impl Editor {
                     self.dirty = true;
                 }
             }
-            Control::Camera { .. } => {
-                ui.label(tr(lang, "Drag the + to an empty area of the game screen. Adjust sensitivity in Settings.", "Kéo dấu + tới chỗ trống trên màn hình game (không đè lên nút). Độ nhạy chỉnh trong Cài đặt."));
+            Control::Camera {
+                ads_key, ads_scale, ..
+            } => {
+                let mut scale = ads_scale;
+                let has_ads = ads_key.is_some();
+                ui.label(tr(
+                    lang,
+                    "Drag the + to an empty area of the game screen. Adjust sensitivity in Settings.",
+                    "Kéo dấu + tới chỗ trống trên màn hình game (không đè lên nút). Độ nhạy chỉnh trong Cài đặt.",
+                ));
+                ui.add_space(4.0);
+                self.key_button(
+                    ui,
+                    Slot::CamAds(i),
+                    tr(lang, "ADS / Scope key:", "Phím ngắm (ADS):"),
+                );
+                if has_ads
+                    && ui
+                        .small_button(tr(lang, "Clear ADS key", "Xoá phím ngắm"))
+                        .clicked()
+                {
+                    if let Control::Camera { ads_key, .. } = &mut self.profile.controls[i] {
+                        *ads_key = None;
+                    }
+                    self.dirty = true;
+                }
+                if ui
+                    .add(egui::Slider::new(&mut scale, 0.15_f32..=1.5_f32).text(tr(
+                        lang,
+                        "ADS sensitivity scale",
+                        "Tỉ lệ nhạy khi ngắm",
+                    )))
+                    .changed()
+                {
+                    if let Control::Camera { ads_scale: s, .. } = &mut self.profile.controls[i] {
+                        *s = scale;
+                    }
+                    self.dirty = true;
+                }
             }
             Control::Tap { key, pos }
             | Control::Hold { key, pos }
@@ -1006,7 +1098,7 @@ impl Editor {
 impl Slot {
     fn control(self) -> Option<usize> {
         match self {
-            Slot::Button(i) | Slot::Joy(i, _) | Slot::JoyWalk(i) => Some(i),
+            Slot::Button(i) | Slot::Joy(i, _) | Slot::JoyWalk(i) | Slot::CamAds(i) => Some(i),
         }
     }
 }
@@ -1069,5 +1161,21 @@ mod tests {
         let json = serde_json_pretty(&e.profile).unwrap();
         assert_eq!(Profile::from_json(&json).unwrap(), e.profile);
         assert_eq!(slug("Free Fire (iPhone 16 Pro)"), "free-fire-iphone-16-pro");
+    }
+
+    #[test]
+    fn ads_slot_can_share_scope_key_without_swapping() {
+        let mut e = editor();
+        let cam_idx = e
+            .profile
+            .controls
+            .iter()
+            .position(|c| matches!(c, Control::Camera { .. }))
+            .unwrap();
+        let rmb_idx = key_of(&e, "MouseRight").unwrap();
+        e.assign(Slot::CamAds(cam_idx), "MouseRight");
+        assert_eq!(e.get(Slot::CamAds(cam_idx)), "MouseRight");
+        assert_eq!(e.get(Slot::Button(rmb_idx)), "MouseRight");
+        e.profile.validate().unwrap();
     }
 }

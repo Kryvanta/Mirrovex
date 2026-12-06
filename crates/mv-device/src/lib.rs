@@ -25,6 +25,7 @@ use idevice::{
         is_rtcp,
     },
     core_device_proxy::CoreDeviceProxy,
+    http::HttpRequest,
     pairing_file::PairingFile,
     provider::IdeviceProvider,
     rsd::RsdHandshake,
@@ -40,13 +41,30 @@ const CLIENT_SUPPORTED_FEATURES: u64 = 140;
 /// backboardd needs a moment to authenticate the HID surfaces against a fresh media stream.
 const HID_AUTH_SETTLE: Duration = Duration::from_millis(400);
 
+/// Capabilities supported by the active device connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DeviceCapabilities {
+    pub multi_touch: bool,
+    pub manual_rotate: bool,
+    pub android_nav: bool,
+}
+
+/// Chunk or stream boundary sent from a device backend to the video decoder.
+#[derive(Debug, Clone)]
+pub enum VideoPacket {
+    Data(Vec<u8>),
+    /// Stream geometry or rotation changed; restart decoder before subsequent chunks.
+    Reset,
+}
+
 /// Status updates for the UI.
 #[derive(Debug, Clone)]
 pub enum DeviceEvent {
     Status(String),
-    /// Media stream + HID are live.
+    /// Media stream + input are live.
     Ready {
         udid: String,
+        capabilities: DeviceCapabilities,
     },
     Error(String),
     /// Stream ended (cable pulled, phone locked/asleep, etc.).
@@ -57,28 +75,45 @@ pub enum DeviceEvent {
 
 /// Channels the app hands to [`run`].
 pub struct DeviceIo {
-    /// Annex-B HEVC bytes (VPS/SPS/PPS + slices) for the decoder.
-    pub video: std::sync::mpsc::SyncSender<Vec<u8>>,
+    /// Annex-B video bytes (plus stream reset markers) for the decoder.
+    pub video: std::sync::mpsc::SyncSender<VideoPacket>,
     /// Touch frames from the app: each is the full contact list for one report.
     pub touches: mpsc::UnboundedReceiver<Vec<Contact>>,
-    /// Hardware buttons to press.
+    /// Hardware or navigation buttons to press.
     pub buttons: mpsc::UnboundedReceiver<Button>,
     pub events: std::sync::mpsc::Sender<DeviceEvent>,
 }
 
-/// A hardware button on the phone.
+/// A hardware or system navigation button on the phone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Button {
     Home,
+    Back,
+    Recents,
 }
 
 impl Button {
-    /// (HID usage page, usage, hold time) - Consumer-page Menu is the Home button.
-    fn usage(self) -> (u64, u64, Duration) {
+    /// (HID usage page, usage, hold time) - Consumer-page Menu is the iPhone Home button.
+    fn usage(self) -> Option<(u64, u64, Duration)> {
         match self {
-            Button::Home => (0x0C, 0x40, Duration::from_millis(80)),
+            Button::Home => Some((0x0C, 0x40, Duration::from_millis(80))),
+            Button::Back | Button::Recents => None,
         }
     }
+}
+
+/// Perform an HTTPS GET request using the already-bundled `idevice` HTTP client.
+pub async fn http_get(url: &str, user_agent: &str) -> Result<(u16, Vec<u8>), String> {
+    let resp = tokio::time::timeout(
+        Duration::from_secs(10),
+        HttpRequest::get(url)
+            .header("User-Agent", user_agent)
+            .send(),
+    )
+    .await
+    .map_err(|_| "request timed out".to_string())?
+    .map_err(|e| format!("request failed: {e:?}"))?;
+    Ok((resp.status, resp.body))
 }
 
 fn to_hid(c: &Contact) -> TouchscreenContact {
@@ -347,7 +382,14 @@ async fn session(io: &mut DeviceIo, send: &impl Fn(DeviceEvent)) -> Result<Strin
         }
     };
 
-    send(DeviceEvent::Ready { udid });
+    send(DeviceEvent::Ready {
+        udid,
+        capabilities: DeviceCapabilities {
+            multi_touch: true,
+            manual_rotate: true,
+            android_nav: false,
+        },
+    });
     log::info!(
         "streaming; receiver {receiver_ip}:{}",
         video_udp.local_port()
@@ -386,7 +428,9 @@ async fn session(io: &mut DeviceIo, send: &impl Fn(DeviceEvent)) -> Result<Strin
     let (button_tx, mut button_rx) = mpsc::unbounded_channel::<Button>();
     let button_task = tokio::spawn(async move {
         while let Some(button) = button_rx.recv().await {
-            let (page, usage, hold) = button.usage();
+            let Some((page, usage, hold)) = button.usage() else {
+                continue;
+            };
             log::info!("button {button:?}");
             let Some(indigo) = indigo.as_mut() else {
                 log::warn!("button {button:?}: no hid.indigo service on this device");
@@ -462,7 +506,7 @@ async fn session(io: &mut DeviceIo, send: &impl Fn(DeviceEvent)) -> Result<Strin
                                         au = with_params;
                                     }
                                 }
-                                match io.video.try_send(au) {
+                                match io.video.try_send(VideoPacket::Data(au)) {
                                     Ok(()) => {}
                                     Err(std::sync::mpsc::TrySendError::Full(_)) => {
                                         log::warn!("video decoder behind; resyncing to next keyframe");
@@ -775,7 +819,7 @@ fn same_move_topology(a: &[Contact], b: &[Contact]) -> bool {
 
 /// Collapses any back-to-back move-only frames queued in `rx` into `current`.
 /// Returns the frame to send plus an optional state-transition frame to send immediately after.
-fn coalesce_pending_touch(
+pub fn coalesce_pending_touch(
     mut current: Vec<Contact>,
     rx: &mut mpsc::UnboundedReceiver<Vec<Contact>>,
 ) -> (Vec<Contact>, Option<Vec<Contact>>) {

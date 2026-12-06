@@ -4,7 +4,7 @@
 [![Release](https://img.shields.io/github/v/release/Kryvanta/Mirrovex?style=flat-square)](https://github.com/Kryvanta/Mirrovex/releases)
 [![License](https://img.shields.io/badge/License-AGPL--3.0-8B5CF6?style=flat-square)](LICENSE)
 
-**Mirror and control an iPhone or Android phone from Windows or macOS.** Connect by USB and choose the device type in Settings. iPhone supports multi-touch game controls; Android currently supports mirroring and one-finger mouse input through ADB.
+**Mirror and control an iPhone or Android phone from Windows or macOS.** Connect by USB (or optional ADB Wi-Fi for Android) and choose the device type in Settings. Both iPhone and Android Engine 2.0 support 60 fps mirroring, 5-finger multi-touch, and Game mode.
 
 [Tiếng Việt](README.vi.md) - Developed by [Kryvanta](https://github.com/Kryvanta) - See also: [iDesk](https://github.com/Kryvanta/iDesk), [Olyvexis](https://github.com/Kryvanta/Olyvexis), [Trilith](https://github.com/Kryvanta/Trilith)
 
@@ -16,11 +16,12 @@
 
 ## Features
 
-- **Mirroring**: HEVC stream at up to 60 fps, hardware-decoded (VideoToolbox / D3D11VA), Fast / Low / Medium / Native quality presets, follows the iPhone's rotation. Fast favors speed; Low and Medium use a sharper downscaling filter.
-- **Touch**: click, drag and swipe on the picture; up to 5 touches at once; real Home button.
-- **Game mode**: locks the mouse to the window. The mouse turns the camera, `WASD` drives the joystick, and keys and mouse buttons press on-screen buttons.
-- **Key mapping editor**: click an empty spot to add a button and press its key, drag to move, set joystick and camera areas. Profiles are plain JSON.
+- **Mirroring**: HEVC stream (iPhone) or H.264 MediaCodec stream (Android Engine 2.0) at up to 60 fps, hardware-decoded (VideoToolbox / D3D11VA), Fast / Low / Medium / Native quality presets, follows the phone's rotation and foldable screen changes. Fast favors speed; Low and Medium use a sharper downscaling filter.
+- **Touch & navigation**: click, drag and swipe on the picture; up to 5 touches at once; real Home button on iPhone and Back / Home / Recents buttons on Android.
+- **Game mode**: locks the mouse to the window. The mouse turns the camera, `WASD` drives the joystick, and keys and mouse buttons press on-screen buttons. Supports ADS / Scope sensitivity scaling (`ads_key`, `ads_scale`) that can share a key with your Scope button.
+- **Key mapping editor & profiles**: click an empty spot to add a button and press its key, drag to move, set joystick, camera, and ADS key/scale. Profiles are plain JSON and can be opened, exported, duplicated, or deleted in Settings.
 - **Macros**: in the key mapping editor, choose **+ Macro**, bind a key, then add up to 32 taps. Each step has X/Y coordinates and a delay after the previous tap is released (ms). A macro runs once per key press.
+- **Capture, Link & updates**: save PNG screenshots (**Shot**) and zero-reencode MP4 screen recordings (**Rec**) into `Pictures/Mirrovex`, forward Olyvexis over USB with one click (**Settings > Kryvanta Link**), copy diagnostics, and check GitHub Releases directly from **Settings > Updates**.
 
 ## Quick start (iPhone)
 
@@ -42,9 +43,9 @@
 
 New installs open with English controls. Choose **Settings > Language / Ngôn ngữ** to switch between English and Vietnamese. Existing saved settings keep Vietnamese until changed.
 
-For Android, choose **Android** in Settings and reopen Mirrovex. ADB `screenrecord` provides H.264 video and ADB `input` sends a tap or swipe when the mouse is released. This path has higher latency and does not support simultaneous touches or game mode. Changing phone orientation may require reopening Mirrovex.
+For Android, choose **Android** in Settings. Android Engine 2.0 pushes a small rootless DEX agent (`mirrovex-agent.jar`) over ADB (`app_process` + `adb forward`) with nothing permanently installed, enabling 60 fps H.264 mirroring, auto-rotation, 5-finger multi-touch, Game mode, and Back / Home / Recents buttons. You can optionally enable **Allow ADB over Wi-Fi** and select a specific Android device in Settings. If an unusual ROM rejects the agent, Mirrovex automatically falls back to legacy ADB `screenrecord` and one-finger `input`.
 
-If no picture appears, unlock the phone and check the USB cable. On iPhone, tap **Trust** and confirm Developer Mode; on Windows, check the Apple USB driver. On Android, allow USB debugging and verify that `adb devices` lists one authorized USB device. If Mirrovex reports a missing decoder, install `ffmpeg` for source builds or use a packaged release that includes it.
+If no picture appears, unlock the phone and check the USB cable. On iPhone, tap **Trust** and confirm Developer Mode; on Windows, check the Apple USB driver. On Android, allow USB debugging and verify that `adb devices` lists an authorized device. If Mirrovex reports a missing decoder, install `ffmpeg` for source builds or use a packaged release that includes it.
 
 | Key | Does |
 | --- | --- |
@@ -83,12 +84,14 @@ The Windows cross-build needs `rustup target add x86_64-pc-windows-gnu` and `bre
 
 | Path | Role |
 | --- | --- |
-| `app/` | GUI (egui), ffmpeg decoder, key mapping editor |
-| `crates/mv-device/` | iPhone connection: USB tunnel, video, touch, rotation, Home |
-| `app/src/android.rs` | Android connection: ADB video, one-finger input, Home |
-| `crates/mv-keymap/` | Profiles and the key-to-touch engine |
+| `app/` | GUI (egui), ffmpeg decoder (`decoder.rs`), capture (`recorder.rs`), update checker (`update.rs`), key editor |
+| `android-agent/` | Rootless Java DEX agent (`mirrovex-agent.jar`) for 60 fps Android H.264 + multi-touch |
+| `crates/mv-device/` | iPhone connection: USB tunnel, video, touch, rotation, Home, HTTP helper |
+| `app/src/android.rs` | Android Engine 2.0 client (agent + Wi-Fi/device selection + legacy `screenrecord` fallback) |
+| `crates/mv-keymap/` | Profiles, ADS scaling, and the key-to-touch engine |
 | `crates/mv-touch/` | Touch slots, orientation, coordinates |
 | `profiles/` | Bundled game profiles |
+| `scripts/` | Build Android DEX agent (`build-android-agent.sh`), bundle macOS / Windows packages |
 
 ```bash
 cargo fmt --all --check && cargo clippy --workspace --all-targets && cargo test --workspace

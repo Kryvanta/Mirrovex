@@ -1,17 +1,17 @@
 //! Video decoder: pipes Annex-B HEVC or H.264 into `ffmpeg` and reads raw RGBA frames
-//! back. Hardware decode (VideoToolbox on macOS, D3D11VA on Windows) keeps it cheap. iPhone frames
-//! stay in portrait orientation and the GUI rotates them on the GPU; Android frames are upright.
+//! back. Hardware decode (VideoToolbox on macOS, D3D11VA on Windows) keeps it cheap.
 //!
-//! P4 replaces this with in-process VideoToolbox / Media Foundation decoding.
+//! Supports seamless stream resets (e.g. Android rotation or foldable display transitions)
+//! by restarting `ffmpeg` while keeping the same [`SharedFrame`] and [`VideoPacket`] channel.
 
 use std::{
     collections::VecDeque,
     io::{BufRead, BufReader, Read, Write},
     path::PathBuf,
-    process::{Child, Command, Stdio},
+    process::{Child, ChildStdin, Command, Stdio},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         mpsc,
     },
     thread,
@@ -20,6 +20,9 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use eframe::egui::{self, ColorImage};
+use mv_device::VideoPacket;
+
+use crate::recorder::SharedRecorder;
 
 /// A decoded frame in the device's native buffer orientation.
 pub struct Frame {
@@ -28,11 +31,12 @@ pub struct Frame {
 
 /// Newest decoded frame, taken (moved out) by the GUI - never a queue.
 pub type SharedFrame = Arc<Mutex<Option<Frame>>>;
-/// Latest measured decode+pipe latency in milliseconds (HEVC AU in -> RGB frame out).
+/// Latest measured decode+pipe latency in milliseconds.
 pub type SharedLatencyMs = Arc<AtomicU32>;
 
 pub struct Decoder {
-    child: Child,
+    stopped: Arc<AtomicBool>,
+    child: Arc<Mutex<Option<Child>>>,
 }
 
 #[derive(Clone, Copy)]
@@ -43,8 +47,13 @@ pub enum Codec {
 
 impl Drop for Decoder {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.stopped.store(true, Ordering::Relaxed);
+        if let Ok(mut guard) = self.child.lock()
+            && let Some(mut c) = guard.take()
+        {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
     }
 }
 
@@ -89,7 +98,7 @@ fn ffmpeg_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(name))
 }
 
-fn command() -> Command {
+pub(crate) fn ffmpeg_command() -> Command {
     #[allow(unused_mut)]
     let mut c = Command::new(ffmpeg_path());
     #[cfg(windows)]
@@ -112,17 +121,20 @@ fn hwaccel() -> &'static [&'static str] {
     }
 }
 
-/// Start ffmpeg. `video` yields Annex-B chunks. `max_height` scales the picture down
-/// to at most that many rows; `None` keeps the stream's own size. The fast preset
-/// favors decode speed; higher presets preserve detail when downscaling.
-pub fn spawn(
-    video: mpsc::Receiver<Vec<u8>>,
+struct ActiveProcess {
+    stdin: ChildStdin,
+    timestamps: Arc<Mutex<VecDeque<Instant>>>,
+}
+
+fn spawn_ffmpeg_process(
     max_height: Option<u32>,
     codec: Codec,
     hw_decode: bool,
+    slot: SharedFrame,
+    latency_ms: SharedLatencyMs,
     repaint: egui::Context,
-) -> Result<(Decoder, SharedFrame, SharedLatencyMs)> {
-    log::info!("decoder mode: hwaccel={hw_decode}, max_height={max_height:?}");
+    shared_child: Arc<Mutex<Option<Child>>>,
+) -> Result<ActiveProcess> {
     let mut args: Vec<String> = ["-hide_banner", "-loglevel", "info", "-nostats"]
         .iter()
         .map(|s| s.to_string())
@@ -177,7 +189,7 @@ pub fn spawn(
         .map(|s| s.to_string()),
     );
 
-    let mut child = command()
+    let mut child = ffmpeg_command()
         .args(&args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -185,37 +197,19 @@ pub fn spawn(
         .spawn()
         .context("cannot start ffmpeg")?;
 
-    let mut stdin = child.stdin.take().unwrap();
+    let stdin = child.stdin.take().unwrap();
     let mut stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
+    {
+        let mut guard = shared_child.lock().unwrap();
+        if let Some(mut old) = guard.replace(child) {
+            let _ = old.kill();
+            let _ = old.wait();
+        }
+    }
 
     let timestamps: Arc<Mutex<VecDeque<Instant>>> =
         Arc::new(Mutex::new(VecDeque::with_capacity(8)));
-    let ts_in = timestamps.clone();
-
-    // MV_DUMP=path.h265 tees the exact Annex-B stream fed to the decoder (debugging).
-    let mut dump = std::env::var("MV_DUMP")
-        .ok()
-        .and_then(|p| std::fs::File::create(p).ok());
-    thread::Builder::new()
-        .name("ffmpeg-in".into())
-        .spawn(move || {
-            while let Ok(buf) = video.recv() {
-                if let Some(f) = dump.as_mut() {
-                    let _ = f.write_all(&buf);
-                }
-                if stdin.write_all(&buf).and_then(|_| stdin.flush()).is_err() {
-                    break;
-                }
-                if matches!(codec, Codec::Hevc) {
-                    let mut q = ts_in.lock().unwrap();
-                    if q.len() >= 8 {
-                        q.pop_front();
-                    }
-                    q.push_back(Instant::now());
-                }
-            }
-        })?;
 
     // Output size is only known once ffmpeg has seen the SPS: read it from the log.
     let (size_tx, size_rx) = mpsc::channel::<(usize, usize)>();
@@ -242,11 +236,7 @@ pub fn spawn(
             }
         })?;
 
-    let slot: SharedFrame = Arc::new(Mutex::new(None));
-    let out = slot.clone();
-    let latency_ms: SharedLatencyMs = Arc::new(AtomicU32::new(0));
-    let latency_out = latency_ms.clone();
-    let ts_out = timestamps;
+    let ts_out = timestamps.clone();
     thread::Builder::new()
         .name("ffmpeg-out".into())
         .spawn(move || {
@@ -256,22 +246,133 @@ pub fn spawn(
             let mut seq = 0u64;
             while stdout.read_exact(&mut bytes).is_ok() {
                 seq += 1;
-                if matches!(codec, Codec::Hevc)
-                    && let Some(sent_at) = ts_out.lock().unwrap().pop_front()
-                {
-                    latency_out.store(
+                if let Some(sent_at) = ts_out.lock().unwrap().pop_front() {
+                    latency_ms.store(
                         sent_at.elapsed().as_millis().min(9999) as u32,
                         Ordering::Relaxed,
                     );
                 }
                 let image = ColorImage::from_rgb([w, h], &bytes);
-                *out.lock().unwrap() = Some(Frame { image });
+                *slot.lock().unwrap() = Some(Frame { image });
                 repaint.request_repaint();
             }
             log::info!("decoder stopped after {seq} frames");
         })?;
 
-    Ok((Decoder { child }, slot, latency_ms))
+    Ok(ActiveProcess { stdin, timestamps })
+}
+
+fn close_active_process(
+    active: &mut Option<ActiveProcess>,
+    shared_child: &Arc<Mutex<Option<Child>>>,
+) {
+    drop(active.take());
+    if let Ok(mut guard) = shared_child.lock()
+        && let Some(mut child) = guard.take()
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+/// Start the decoder supervisor. `video` yields Annex-B chunks or reset markers.
+pub fn spawn(
+    video: mpsc::Receiver<VideoPacket>,
+    max_height: Option<u32>,
+    codec: Codec,
+    hw_decode: bool,
+    recorder: SharedRecorder,
+    repaint: egui::Context,
+) -> Result<(Decoder, SharedFrame, SharedLatencyMs)> {
+    log::info!("decoder mode: hwaccel={hw_decode}, max_height={max_height:?}");
+    check_ffmpeg()?;
+
+    let slot: SharedFrame = Arc::new(Mutex::new(None));
+    let latency_ms: SharedLatencyMs = Arc::new(AtomicU32::new(0));
+    let stopped = Arc::new(AtomicBool::new(false));
+    let shared_child: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
+
+    // MV_DUMP=path.h265 tees the exact Annex-B stream fed to the decoder (debugging).
+    let mut dump = std::env::var("MV_DUMP")
+        .ok()
+        .and_then(|p| std::fs::File::create(p).ok());
+
+    let slot_sup = slot.clone();
+    let lat_sup = latency_ms.clone();
+    let stopped_sup = stopped.clone();
+    let child_sup = shared_child.clone();
+
+    thread::Builder::new()
+        .name("ffmpeg-supervisor".into())
+        .spawn(move || {
+            let mut active: Option<ActiveProcess> = None;
+            while let Ok(pkt) = video.recv() {
+                if stopped_sup.load(Ordering::Relaxed) {
+                    break;
+                }
+                match pkt {
+                    VideoPacket::Reset => {
+                        log::info!("decoder resetting for stream geometry change");
+                        close_active_process(&mut active, &child_sup);
+                    }
+                    VideoPacket::Data(buf) => {
+                        if let Some(f) = dump.as_mut() {
+                            let _ = f.write_all(&buf);
+                        }
+                        if let Ok(mut rec_guard) = recorder.lock()
+                            && let Some(rec) = rec_guard.as_mut()
+                            && let Err(e) = rec.push(&buf)
+                        {
+                            log::warn!("recording write error: {e}");
+                            *rec_guard = None;
+                        }
+                        if active.is_none() {
+                            match spawn_ffmpeg_process(
+                                max_height,
+                                codec,
+                                hw_decode,
+                                slot_sup.clone(),
+                                lat_sup.clone(),
+                                repaint.clone(),
+                                child_sup.clone(),
+                            ) {
+                                Ok(proc) => active = Some(proc),
+                                Err(e) => {
+                                    log::error!("failed to spawn ffmpeg: {e:#}");
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some(proc) = active.as_mut() {
+                            if proc
+                                .stdin
+                                .write_all(&buf)
+                                .and_then(|_| proc.stdin.flush())
+                                .is_err()
+                            {
+                                close_active_process(&mut active, &child_sup);
+                                continue;
+                            }
+                            let mut q = proc.timestamps.lock().unwrap();
+                            if q.len() >= 8 {
+                                q.pop_front();
+                            }
+                            q.push_back(Instant::now());
+                        }
+                    }
+                }
+            }
+            close_active_process(&mut active, &child_sup);
+        })?;
+
+    Ok((
+        Decoder {
+            stopped,
+            child: shared_child,
+        },
+        slot,
+        latency_ms,
+    ))
 }
 
 fn parse_size(line: &str) -> Option<(usize, usize)> {
@@ -284,7 +385,7 @@ fn parse_size(line: &str) -> Option<(usize, usize)> {
 }
 
 pub fn check_ffmpeg() -> Result<()> {
-    match command()
+    match ffmpeg_command()
         .arg("-version")
         .stdout(Stdio::null())
         .stderr(Stdio::null())

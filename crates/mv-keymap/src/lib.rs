@@ -52,6 +52,9 @@ fn default_toggle_key() -> String {
 fn default_walk_scale() -> f32 {
     0.5
 }
+fn default_ads_scale() -> f32 {
+    0.65
+}
 
 /// A game's control layout.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -85,11 +88,16 @@ pub enum Control {
     },
     /// Mouse motion drags a finger that starts at `anchor`; when it leaves `region`
     /// ([u0, v0, u1, v1]) it is lifted and put back at `anchor`. `sensitivity` is view units per
-    /// mouse count, [horizontal, vertical].
+    /// mouse count, [horizontal, vertical]. Optional `ads_key` scales sensitivity by `ads_scale`
+    /// while held (or toggled).
     Camera {
         anchor: [f32; 2],
         region: [f32; 4],
         sensitivity: [f32; 2],
+        #[serde(default)]
+        ads_key: Option<String>,
+        #[serde(default = "default_ads_scale")]
+        ads_scale: f32,
     },
     /// Finger down while the key is held.
     Hold { key: String, pos: [f32; 2] },
@@ -176,6 +184,8 @@ impl Profile {
                     anchor,
                     region,
                     sensitivity,
+                    ads_key,
+                    ads_scale,
                 } => {
                     cameras += 1;
                     pt(anchor, "camera anchor")?;
@@ -188,6 +198,14 @@ impl Profile {
                     }
                     if sensitivity.iter().any(|s| s.is_nan() || *s <= 0.0) {
                         return Err("camera: sensitivity must be > 0".into());
+                    }
+                    if let Some(k) = ads_key
+                        && (!key_name_is_known(k) || k == &self.toggle_key)
+                    {
+                        return Err(format!("camera: invalid ads_key {k:?}"));
+                    }
+                    if !ads_scale.is_finite() || !(0.1..=2.0).contains(ads_scale) {
+                        return Err("camera: ads_scale must be in [0.1, 2.0]".into());
                     }
                 }
                 Control::Hold { pos, key }
@@ -305,6 +323,14 @@ enum CamState {
     },
 }
 
+struct CameraSpec<'a> {
+    anchor: [f32; 2],
+    region: [f32; 4],
+    sensitivity: [f32; 2],
+    ads_key: Option<&'a str>,
+    ads_scale: f32,
+}
+
 #[derive(Debug, Clone)]
 pub struct Engine {
     profile: Profile,
@@ -314,6 +340,7 @@ pub struct Engine {
     cam: CamState,
     /// Player tuning on top of the profile: [horizontal, vertical] sensitivity multipliers and axis inversion.
     cam_scale: [f32; 2],
+    cam_ads_scale: f32,
     cam_invert: [bool; 2],
     buttons: Vec<ButtonRt>,
     macros: Vec<MacroPhase>,
@@ -332,6 +359,7 @@ impl Engine {
             joy: JoyPhase::Idle,
             cam: CamState::Up,
             cam_scale: [1.0, 1.0],
+            cam_ads_scale: 1.0,
             cam_invert: [false, false],
             buttons: vec![
                 ButtonRt {
@@ -588,15 +616,44 @@ impl Engine {
         self.cam_invert = invert;
     }
 
-    fn camera(&self) -> Option<([f32; 2], [f32; 4], [f32; 2])> {
+    /// Additional multiplier applied when the profile's ADS key is active.
+    pub fn set_camera_ads_scale(&mut self, scale: f32) {
+        if scale.is_finite() && scale > 0.0 {
+            self.cam_ads_scale = scale;
+        }
+    }
+
+    fn camera(&self) -> Option<CameraSpec<'_>> {
         self.profile.controls.iter().find_map(|c| match c {
             Control::Camera {
                 anchor,
                 region,
                 sensitivity,
-            } => Some((*anchor, *region, *sensitivity)),
+                ads_key,
+                ads_scale,
+            } => Some(CameraSpec {
+                anchor: *anchor,
+                region: *region,
+                sensitivity: *sensitivity,
+                ads_key: ads_key.as_deref(),
+                ads_scale: *ads_scale,
+            }),
             _ => None,
         })
+    }
+
+    fn is_ads_active(&self, ads_key: Option<&str>) -> bool {
+        let Some(k) = ads_key else {
+            return false;
+        };
+        if self.keys_down.contains(k) {
+            return true;
+        }
+        self.profile
+            .controls
+            .iter()
+            .zip(&self.buttons)
+            .any(|(c, b)| matches!(c, Control::Toggle { key, .. } if key == k) && b.slot.is_some())
     }
 
     fn apply_camera_move(
@@ -643,15 +700,32 @@ impl Engine {
 
     /// Raw mouse motion (counts) while the mouse is captured.
     pub fn mouse_delta(&mut self, dx: f64, dy: f64, now: Instant, t: &mut TouchState) {
-        let Some((anchor, region, sens)) = self.camera() else {
+        let Some(cam) = self.camera() else {
             return;
+        };
+        let (anchor, region, sens, ads_key, ads_scale) = (
+            cam.anchor,
+            cam.region,
+            cam.sensitivity,
+            cam.ads_key,
+            cam.ads_scale,
+        );
+        let ads_mult = if self.is_ads_active(ads_key) {
+            ads_scale * self.cam_ads_scale
+        } else {
+            1.0
         };
         let sign = |inv: bool| if inv { -1.0 } else { 1.0 };
         let d = [
-            (dx as f32 * sens[0] * self.cam_scale[0] * sign(self.cam_invert[0]))
+            (dx as f32 * sens[0] * self.cam_scale[0] * ads_mult * sign(self.cam_invert[0]))
                 .clamp(-CAM_MAX_PENDING, CAM_MAX_PENDING),
-            (dy as f32 * sens[1] * self.cam_scale[1] * self.aspect * sign(self.cam_invert[1]))
-                .clamp(-CAM_MAX_PENDING, CAM_MAX_PENDING),
+            (dy as f32
+                * sens[1]
+                * self.cam_scale[1]
+                * ads_mult
+                * self.aspect
+                * sign(self.cam_invert[1]))
+            .clamp(-CAM_MAX_PENDING, CAM_MAX_PENDING),
         ];
         match self.cam {
             CamState::Up => {
@@ -730,22 +804,22 @@ impl Engine {
         if let CamState::Recentering { at, pending } = self.cam
             && t.is_free(CAMERA_SLOT)
             && now.saturating_duration_since(at) >= CAM_RECENTER_GAP
-            && let Some((anchor, _, _)) = self.camera()
+            && let Some(cam) = self.camera()
         {
-            self.put(t, CAMERA_SLOT, anchor);
+            self.put(t, CAMERA_SLOT, cam.anchor);
             self.cam = CamState::Landing { at: now, pending };
         }
         if let CamState::Landing { at, pending } = self.cam
             && now.saturating_duration_since(at) >= CAM_SETTLE
-            && let Some((anchor, region, _)) = self.camera()
+            && let Some(cam) = self.camera()
         {
-            self.apply_camera_move(anchor, pending, region, now, t);
+            self.apply_camera_move(cam.anchor, pending, cam.region, now, t);
         }
         if let CamState::Down { pos, last_move } = self.cam
             && now.saturating_duration_since(last_move) >= CAM_IDLE_RECENTER
-            && let Some((anchor, _, _)) = self.camera()
-            && ((pos[0] - anchor[0]).abs() > CAM_IDLE_DEADZONE
-                || (pos[1] - anchor[1]).abs() > CAM_IDLE_DEADZONE)
+            && let Some(cam) = self.camera()
+            && ((pos[0] - cam.anchor[0]).abs() > CAM_IDLE_DEADZONE
+                || (pos[1] - cam.anchor[1]).abs() > CAM_IDLE_DEADZONE)
         {
             let _ = t.release(CAMERA_SLOT);
             self.cam = CamState::Recentering {
@@ -1245,5 +1319,47 @@ mod tests {
         ] {
             Profile::from_json(raw).unwrap_or_else(|e| panic!("{name}: {e}"));
         }
+    }
+
+    #[test]
+    fn ads_key_shares_button_and_scales_camera_sensitivity() {
+        let p = Profile::from_json(
+            r#"{
+              "name": "ads-test",
+              "controls": [
+                {"type":"camera","anchor":[0.5,0.5],"region":[0.1,0.1,0.9,0.9],"sensitivity":[0.01,0.01],"ads_key":"MouseRight","ads_scale":0.5},
+                {"type":"toggle","key":"MouseRight","pos":[0.9,0.5]}
+              ]
+            }"#,
+        )
+        .unwrap();
+        let mut e = Engine::new(p);
+        let mut t = TouchState::new();
+        e.set_orientation(Orientation::Portrait, &mut t);
+        e.set_camera_ads_scale(0.5); // effective ADS multiplier = 0.5 * 0.5 = 0.25
+
+        let t0 = Instant::now();
+        e.mouse_delta(0.0, 0.0, t0, &mut t);
+        t.frame();
+        let t_down = t0 + CAM_SETTLE;
+        e.tick(t_down, &mut t);
+
+        // Normal look: +10 -> +0.10 -> 0.60
+        e.mouse_delta(10.0, 0.0, t_down, &mut t);
+        assert_eq!(view(&t.frame()[0]), (0.6, 0.5));
+
+        // Toggle ADS on: +20 -> +20 * 0.01 * 0.25 = +0.05 -> 0.65
+        e.key("MouseRight", true, t_down, &mut t);
+        e.key("MouseRight", false, t_down, &mut t);
+        t.frame();
+        e.mouse_delta(20.0, 0.0, t_down, &mut t);
+        assert_eq!(view(&t.frame()[0]), (0.65, 0.5));
+
+        // Toggle ADS off: +10 -> +0.10 -> 0.75
+        e.key("MouseRight", true, t_down, &mut t);
+        e.key("MouseRight", false, t_down, &mut t);
+        t.frame();
+        e.mouse_delta(10.0, 0.0, t_down, &mut t);
+        assert_eq!(view(&t.frame()[0]), (0.75, 0.5));
     }
 }

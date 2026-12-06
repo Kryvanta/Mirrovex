@@ -12,6 +12,8 @@ mod app;
 mod decoder;
 mod editor;
 mod logbuf;
+mod recorder;
+mod update;
 
 use std::sync::Arc;
 

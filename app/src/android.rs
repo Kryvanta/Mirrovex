@@ -1,15 +1,74 @@
-//! USB Android mirror using the ADB screenrecord stream and shell input commands.
-//! ADB input has one pointer, so a gesture is sent when its contact is released.
+//! Android mirror and input backend.
+//!
+//! Primary path (Android Engine 2.0): pushes an embedded 10 KB DEX agent (`mirrovex-agent.jar`)
+//! to `/data/local/tmp`, forwards an abstract socket via `adb forward`, streams low-latency
+//! MediaCodec H.264 with auto-rotation, and injects 5-finger `MotionEvent` reports + nav keys.
+//!
+//! Fallback path: if the agent fails to start on an unusual ROM, falls back to `adb exec-out
+//! screenrecord` and one-finger `adb shell input`.
 
 use std::{
-    io::Read,
+    io::{BufRead, BufReader, Read, Write},
+    net::{TcpListener, TcpStream},
     path::PathBuf,
     process::{Child, Command, Stdio},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-use mv_device::{Button, DeviceEvent, DeviceIo};
+use mv_device::{
+    Button, DeviceCapabilities, DeviceEvent, DeviceIo, VideoPacket, coalesce_pending_touch,
+};
 use mv_touch::Contact;
+
+const AGENT_JAR: &[u8] = include_bytes!("../assets/mirrovex-agent.jar");
+const AGENT_REMOTE_PATH: &str = "/data/local/tmp/mirrovex-agent.jar";
+
+const MSG_VIDEO_CONFIG: u8 = 1;
+const MSG_VIDEO_DATA: u8 = 2;
+
+const CMD_TOUCH_FRAME: u8 = 1;
+const CMD_KEY_EVENT: u8 = 2;
+
+const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AndroidDevice {
+    pub serial: String,
+    pub model: Option<String>,
+    pub is_wifi: bool,
+    pub state: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AndroidConfig {
+    pub max_height: Option<u32>,
+    pub include_wifi: bool,
+    pub selected_serial: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VideoConfig {
+    pub logical_width: u32,
+    pub logical_height: u32,
+    pub enc_width: u32,
+    pub enc_height: u32,
+    pub rotation: u8,
+}
+
+impl VideoConfig {
+    fn from_bytes(buf: &[u8]) -> Option<Self> {
+        if buf.len() != 17 {
+            return None;
+        }
+        Some(Self {
+            logical_width: u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]),
+            logical_height: u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]),
+            enc_width: u32::from_be_bytes([buf[8], buf[9], buf[10], buf[11]]),
+            enc_height: u32::from_be_bytes([buf[12], buf[13], buf[14], buf[15]]),
+            rotation: buf[16],
+        })
+    }
+}
 
 fn adb_path() -> PathBuf {
     let bin = if cfg!(windows) { "adb.exe" } else { "adb" };
@@ -96,53 +155,465 @@ fn output(args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-fn is_usb_serial(serial: &str) -> bool {
-    !serial.contains(':') && !serial.contains("._adb") && !serial.starts_with("emulator-")
+fn is_wifi_serial(serial: &str) -> bool {
+    serial.contains(':') || serial.contains("._adb")
 }
 
-fn parsed_usb_entries(list: &str) -> impl Iterator<Item = (&str, &str)> {
-    list.lines().filter_map(|line| {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with("List of devices") || trimmed.starts_with('*')
-        {
-            return None;
-        }
-        let mut parts = trimmed.split_whitespace();
-        let serial = parts.next()?;
-        let state = parts.next()?;
-        is_usb_serial(serial).then_some((serial, state))
-    })
-}
-
-fn usb_devices(list: &str) -> Vec<&str> {
-    parsed_usb_entries(list)
-        .filter_map(|(serial, state)| (state == "device").then_some(serial))
+fn parse_devices(list: &str) -> Vec<AndroidDevice> {
+    list.lines()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            if trimmed.is_empty()
+                || trimmed.starts_with("List of devices")
+                || trimmed.starts_with('*')
+            {
+                return None;
+            }
+            let mut parts = trimmed.split_whitespace();
+            let serial = parts.next()?;
+            if serial.starts_with("emulator-") {
+                return None;
+            }
+            let state = parts.next()?;
+            let model =
+                parts.find_map(|tok| tok.strip_prefix("model:").map(|m| m.replace('_', " ")));
+            Some(AndroidDevice {
+                serial: serial.to_owned(),
+                model,
+                is_wifi: is_wifi_serial(serial),
+                state: state.to_owned(),
+            })
+        })
         .collect()
 }
 
-fn has_unauthorized_usb(list: &str) -> bool {
-    parsed_usb_entries(list).any(|(_, state)| state == "unauthorized")
+pub const OLYVEXIS_DEFAULT_PORT: u16 = 8765;
+
+pub fn olyvexis_url(port: u16) -> String {
+    format!("http://127.0.0.1:{port}")
 }
 
-fn device() -> Result<String, String> {
-    let list = output(&["devices", "-l"])?;
-    let mut devices = usb_devices(&list).into_iter();
-    let Some(first) = devices.next() else {
-        if has_unauthorized_usb(&list) {
-            return Err(
-                "Android device unauthorized; unlock phone and tap Allow USB debugging".into(),
-            );
+/// Forwards local TCP [port] to an attached Android phone via `adb forward` so Olyvexis Web Client works over USB.
+pub fn forward_olyvexis(serial: Option<&str>, port: u16) -> Result<String, String> {
+    let target = match serial.filter(|s| !s.trim().is_empty()) {
+        Some(s) => s.to_owned(),
+        None => {
+            let devices = list_devices(true)?;
+            devices
+                .iter()
+                .find(|d| !d.is_wifi)
+                .or_else(|| devices.first())
+                .map(|d| d.serial.clone())
+                .ok_or_else(|| "no Android device found via adb".to_owned())?
         }
-        return Err(
-            "no authorized Android device on USB; enable USB debugging and accept the prompt"
-                .into(),
-        );
     };
-    if devices.next().is_some() {
-        return Err("multiple Android devices connected; disconnect the others".into());
-    }
-    Ok(first.to_owned())
+    let spec = format!("tcp:{port}");
+    output(&["-s", &target, "forward", &spec, &spec])?;
+    Ok(olyvexis_url(port))
 }
+
+pub fn list_devices(include_wifi: bool) -> Result<Vec<AndroidDevice>, String> {
+    let list = output(&["devices", "-l"])?;
+    Ok(parse_devices(&list)
+        .into_iter()
+        .filter(|d| d.state == "device" && (include_wifi || !d.is_wifi))
+        .collect())
+}
+
+fn select_device(list: &str, cfg: &AndroidConfig) -> Result<String, String> {
+    let all = parse_devices(list);
+    if let Some(target) = cfg.selected_serial.as_deref() {
+        if let Some(found) = all.iter().find(|d| d.serial == target) {
+            if found.state == "unauthorized" {
+                return Err(
+                    "Android device unauthorized; unlock phone and tap Allow USB debugging".into(),
+                );
+            }
+            if found.state == "device" {
+                return Ok(found.serial.clone());
+            }
+        }
+        return Err(format!("selected Android device {target} is not connected"));
+    }
+
+    let eligible: Vec<&AndroidDevice> = all
+        .iter()
+        .filter(|d| d.state == "device" && (cfg.include_wifi || !d.is_wifi))
+        .collect();
+
+    if let Some(usb) = eligible.iter().find(|d| !d.is_wifi) {
+        return Ok(usb.serial.clone());
+    }
+    if let Some(first) = eligible.first() {
+        return Ok(first.serial.clone());
+    }
+    if all
+        .iter()
+        .any(|d| d.state == "unauthorized" && (cfg.include_wifi || !d.is_wifi))
+    {
+        return Err("Android device unauthorized; unlock phone and tap Allow USB debugging".into());
+    }
+    Err("no authorized Android device on USB; enable USB debugging and accept the prompt".into())
+}
+
+fn resolve_device(cfg: &AndroidConfig) -> Result<String, String> {
+    let list = output(&["devices", "-l"])?;
+    select_device(&list, cfg)
+}
+
+fn bitrate_for_max_height(max_height: Option<u32>) -> u32 {
+    match max_height {
+        Some(h) if h <= 960 => 6_000_000,
+        Some(h) if h <= 1280 => 8_000_000,
+        Some(h) if h <= 1920 => 12_000_000,
+        _ => 16_000_000,
+    }
+}
+
+fn ensure_agent_pushed(serial: &str) -> Result<(), String> {
+    let expected = AGENT_JAR.len().to_string();
+    if let Ok(wc) = output(&["-s", serial, "shell", "wc", "-c", AGENT_REMOTE_PATH])
+        && wc.split_whitespace().next() == Some(expected.as_str())
+    {
+        return Ok(());
+    }
+
+    let tmp_path = std::env::temp_dir().join(format!("mirrovex-agent-{}.jar", std::process::id()));
+    struct TempGuard(PathBuf);
+    impl Drop for TempGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    std::fs::write(&tmp_path, AGENT_JAR)
+        .map_err(|e| format!("cannot write temporary agent jar: {e}"))?;
+    let _guard = TempGuard(tmp_path.clone());
+    let tmp_str = tmp_path.to_string_lossy();
+    output(&["-s", serial, "push", &tmp_str, AGENT_REMOTE_PATH])?;
+    Ok(())
+}
+
+struct ForwardGuard {
+    serial: String,
+    port: u16,
+}
+
+impl Drop for ForwardGuard {
+    fn drop(&mut self) {
+        let spec = format!("tcp:{}", self.port);
+        let _ = output(&["-s", &self.serial, "forward", "--remove", &spec]);
+    }
+}
+
+struct ChildGuard(Child);
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn pick_unused_port() -> Result<u16, String> {
+    let listener =
+        TcpListener::bind("127.0.0.1:0").map_err(|e| format!("cannot bind local port: {e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("cannot inspect local port: {e}"))?
+        .port();
+    Ok(port)
+}
+
+fn read_agent_packet<R: Read>(reader: &mut R) -> std::io::Result<(u8, Vec<u8>)> {
+    let mut header = [0u8; 5];
+    reader.read_exact(&mut header)?;
+    let kind = header[0];
+    let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
+    if len > MAX_FRAME_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("agent frame too large: {len}"),
+        ));
+    }
+    let mut payload = vec![0u8; len];
+    reader.read_exact(&mut payload)?;
+    Ok((kind, payload))
+}
+
+fn encode_touch_frame(contacts: &[Contact]) -> Vec<u8> {
+    let count = contacts.len().min(u8::MAX as usize);
+    let mut buf = Vec::with_capacity(2 + count * 6);
+    buf.push(CMD_TOUCH_FRAME);
+    buf.push(count as u8);
+    for c in contacts.iter().take(count) {
+        buf.push(c.identity);
+        buf.push(u8::from(c.touching));
+        buf.extend_from_slice(&c.pos.x.to_be_bytes());
+        buf.extend_from_slice(&c.pos.y.to_be_bytes());
+    }
+    buf
+}
+
+fn android_keycode(button: Button) -> i32 {
+    match button {
+        Button::Home => 3,      // KEYCODE_HOME
+        Button::Back => 4,      // KEYCODE_BACK
+        Button::Recents => 187, // KEYCODE_APP_SWITCH
+    }
+}
+
+fn encode_key_event(button: Button) -> [u8; 5] {
+    let code = android_keycode(button).to_be_bytes();
+    [CMD_KEY_EVENT, code[0], code[1], code[2], code[3]]
+}
+
+fn connect_with_retry(
+    port: u16,
+    child: &mut Child,
+    deadline: Instant,
+) -> Result<TcpStream, String> {
+    let addr = format!("127.0.0.1:{port}");
+    loop {
+        if let Ok(Some(status)) = child.try_wait() {
+            return Err(format!("android agent exited early ({status})"));
+        }
+        match TcpStream::connect_timeout(
+            &addr.parse().expect("valid localhost socket"),
+            Duration::from_millis(200),
+        ) {
+            Ok(stream) => {
+                let _ = stream.set_nodelay(true);
+                return Ok(stream);
+            }
+            Err(e) => {
+                if Instant::now() >= deadline {
+                    return Err(format!("timed out connecting to android agent: {e}"));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+}
+
+pub fn run(mut io: DeviceIo, cfg: AndroidConfig) {
+    loop {
+        match session(&mut io, &cfg) {
+            Ok(()) => return,
+            Err(e) => {
+                let _ = io.events.send(DeviceEvent::Error(e));
+            }
+        }
+        if io.touches.is_closed() {
+            return;
+        }
+        while io.touches.try_recv().is_ok() {}
+        while io.buttons.try_recv().is_ok() {}
+        std::thread::sleep(Duration::from_secs(2));
+    }
+}
+
+fn session(io: &mut DeviceIo, cfg: &AndroidConfig) -> Result<(), String> {
+    let _ = io
+        .events
+        .send(DeviceEvent::Status("looking for Android on USB...".into()));
+    let serial = resolve_device(cfg)?;
+    let _ = io.events.send(DeviceEvent::Status(
+        "starting Android screen stream...".into(),
+    ));
+
+    match session_agent(io, &serial, cfg) {
+        Ok(res) => Ok(res),
+        Err(AgentError::Fatal(msg)) => Err(msg),
+        Err(AgentError::Startup(reason)) => {
+            log::warn!("Android Engine 2.0 fallback to legacy screenrecord: {reason}");
+            session_legacy_screenrecord(io, &serial)
+        }
+    }
+}
+
+enum AgentError {
+    Startup(String),
+    Fatal(String),
+}
+
+fn session_agent(io: &mut DeviceIo, serial: &str, cfg: &AndroidConfig) -> Result<(), AgentError> {
+    ensure_agent_pushed(serial).map_err(AgentError::Startup)?;
+    let port = pick_unused_port().map_err(AgentError::Startup)?;
+    let socket_name = format!("mirrovex_{}", std::process::id());
+    let tcp_spec = format!("tcp:{port}");
+    let abs_spec = format!("localabstract:{socket_name}");
+    output(&["-s", serial, "forward", &tcp_spec, &abs_spec]).map_err(AgentError::Startup)?;
+    let _forward_guard = ForwardGuard {
+        serial: serial.to_owned(),
+        port,
+    };
+
+    let max_size = cfg.max_height.unwrap_or(0).to_string();
+    let bitrate = bitrate_for_max_height(cfg.max_height).to_string();
+    let agent_cmd = format!(
+        "CLASSPATH={AGENT_REMOTE_PATH} app_process / dev.kryvanta.mirrovex.Agent {socket_name} {max_size} {bitrate} 60"
+    );
+    let mut child = ChildGuard(
+        adb()
+            .args(["-s", serial, "shell", &agent_cmd])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| AgentError::Startup(format!("cannot spawn android agent: {e}")))?,
+    );
+
+    if let Some(stderr) = child.0.stderr.take() {
+        std::thread::Builder::new()
+            .name("android-agent-log".into())
+            .spawn(move || {
+                for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                    log::info!("android-agent: {line}");
+                }
+            })
+            .ok();
+    }
+
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
+    if let Some(stdout) = child.0.stdout.take() {
+        std::thread::Builder::new()
+            .name("android-agent-stdout".into())
+            .spawn(move || {
+                let mut signalled = false;
+                for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                    if !signalled && line.trim() == "MIRROVEX_LISTENING" {
+                        let _ = ready_tx.send(());
+                        signalled = true;
+                    } else {
+                        log::debug!("android-agent stdout: {line}");
+                    }
+                }
+            })
+            .ok();
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline {
+        if ready_rx.recv_timeout(Duration::from_millis(50)).is_ok() {
+            break;
+        }
+        if let Ok(Some(status)) = child.0.try_wait() {
+            return Err(AgentError::Startup(format!(
+                "android agent exited early ({status})"
+            )));
+        }
+    }
+
+    let (mut video_stream, mut control_stream, initial_cfg) = loop {
+        let mut video_stream =
+            connect_with_retry(port, &mut child.0, deadline).map_err(AgentError::Startup)?;
+        let control_stream =
+            connect_with_retry(port, &mut child.0, deadline).map_err(AgentError::Startup)?;
+        let _ = video_stream.set_read_timeout(Some(Duration::from_secs(4)));
+        match read_agent_packet(&mut video_stream) {
+            Ok((first_kind, first_payload)) => {
+                let _ = video_stream.set_read_timeout(None);
+                if first_kind != MSG_VIDEO_CONFIG {
+                    return Err(AgentError::Startup(format!(
+                        "unexpected initial packet type {first_kind}"
+                    )));
+                }
+                let cfg = VideoConfig::from_bytes(&first_payload)
+                    .ok_or_else(|| AgentError::Startup("invalid initial video config".into()))?;
+                break (video_stream, control_stream, cfg);
+            }
+            Err(e)
+                if e.kind() == std::io::ErrorKind::UnexpectedEof && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+            Err(e) => {
+                return Err(AgentError::Startup(format!("agent handshake failed: {e}")));
+            }
+        }
+    };
+    log::info!(
+        "android-agent ready: logical {}x{}, enc {}x{}, rot {}",
+        initial_cfg.logical_width,
+        initial_cfg.logical_height,
+        initial_cfg.enc_width,
+        initial_cfg.enc_height,
+        initial_cfg.rotation
+    );
+
+    let video_tx = io.video.clone();
+    let reader = std::thread::Builder::new()
+        .name("android-video".into())
+        .spawn(move || {
+            let mut last_cfg = Some(initial_cfg);
+            while let Ok((kind, payload)) = read_agent_packet(&mut video_stream) {
+                match kind {
+                    MSG_VIDEO_CONFIG => {
+                        if let Some(next_cfg) = VideoConfig::from_bytes(&payload)
+                            && last_cfg != Some(next_cfg)
+                        {
+                            log::info!(
+                                "android-agent display changed: logical {}x{}, enc {}x{}, rot {}",
+                                next_cfg.logical_width,
+                                next_cfg.logical_height,
+                                next_cfg.enc_width,
+                                next_cfg.enc_height,
+                                next_cfg.rotation
+                            );
+                            last_cfg = Some(next_cfg);
+                            if video_tx.send(VideoPacket::Reset).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    MSG_VIDEO_DATA if video_tx.send(VideoPacket::Data(payload)).is_err() => break,
+                    _ => {}
+                }
+            }
+        })
+        .map_err(|e| AgentError::Startup(format!("cannot spawn video reader: {e}")))?;
+
+    let _ = io.events.send(DeviceEvent::Ready {
+        udid: serial.to_owned(),
+        capabilities: DeviceCapabilities {
+            multi_touch: true,
+            manual_rotate: false,
+            android_nav: true,
+        },
+    });
+
+    loop {
+        if reader.is_finished() {
+            return Err(AgentError::Fatal("Android screen stream ended".into()));
+        }
+        while let Ok(button) = io.buttons.try_recv() {
+            let bytes = encode_key_event(button);
+            control_stream
+                .write_all(&bytes)
+                .and_then(|_| control_stream.flush())
+                .map_err(|e| AgentError::Fatal(format!("android control write failed: {e}")))?;
+        }
+        match io.touches.try_recv() {
+            Ok(mut frame) => loop {
+                let (to_send, stashed) = coalesce_pending_touch(frame, &mut io.touches);
+                let bytes = encode_touch_frame(&to_send);
+                control_stream
+                    .write_all(&bytes)
+                    .and_then(|_| control_stream.flush())
+                    .map_err(|e| AgentError::Fatal(format!("android touch write failed: {e}")))?;
+                match stashed {
+                    Some(next) => frame = next,
+                    None => break,
+                }
+            },
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => return Ok(()),
+        }
+    }
+}
+
+// ------------------------------------------------------------------ legacy fallback
 
 fn display_size(serial: &str) -> Result<(u32, u32), String> {
     let size = output(&["-s", serial, "shell", "wm", "size"])?;
@@ -225,48 +696,17 @@ fn gesture(
     output(&refs).map(|_| ())
 }
 
-struct Recording(Child);
-impl Drop for Recording {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-pub fn run(mut io: DeviceIo) {
-    loop {
-        match session(&mut io) {
-            Ok(()) => return,
-            Err(e) => {
-                let _ = io.events.send(DeviceEvent::Error(e));
-            }
-        }
-        if io.touches.is_closed() {
-            return;
-        }
-        while io.touches.try_recv().is_ok() {}
-        std::thread::sleep(Duration::from_secs(2));
-    }
-}
-
-fn session(io: &mut DeviceIo) -> Result<(), String> {
-    let _ = io
-        .events
-        .send(DeviceEvent::Status("looking for Android on USB...".into()));
-    let serial = device()?;
-    let viewport = active_viewport(&serial);
+fn session_legacy_screenrecord(io: &mut DeviceIo, serial: &str) -> Result<(), String> {
+    let viewport = active_viewport(serial);
     let size = if let Some((_, size)) = viewport.as_ref() {
         *size
     } else {
-        display_size(&serial)?
+        display_size(serial)?
     };
-    let _ = io.events.send(DeviceEvent::Status(
-        "starting Android screen stream...".into(),
-    ));
     let mut command = adb();
     command.args([
         "-s",
-        &serial,
+        serial,
         "exec-out",
         "screenrecord",
         "--time-limit",
@@ -276,7 +716,7 @@ fn session(io: &mut DeviceIo) -> Result<(), String> {
     if let Some((id, _)) = &viewport {
         command.args(["--display-id", id]);
     }
-    let mut recording = Recording(
+    let mut recording = ChildGuard(
         command
             .arg("-")
             .stdout(Stdio::piped())
@@ -292,7 +732,7 @@ fn session(io: &mut DeviceIo) -> Result<(), String> {
             match stdout.read(&mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    if video.send(buf[..n].to_vec()).is_err() {
+                    if video.send(VideoPacket::Data(buf[..n].to_vec())).is_err() {
                         break;
                     }
                 }
@@ -300,24 +740,32 @@ fn session(io: &mut DeviceIo) -> Result<(), String> {
         }
     });
     let _ = io.events.send(DeviceEvent::Ready {
-        udid: serial.clone(),
+        udid: serial.to_owned(),
+        capabilities: DeviceCapabilities {
+            multi_touch: false,
+            manual_rotate: false,
+            android_nav: true,
+        },
     });
-    let mut down: Option<(Contact, std::time::Instant)> = None;
+    let mut down: Option<(Contact, Instant)> = None;
     loop {
         if reader.is_finished() {
             return Err("Android screen stream ended".into());
         }
-        if let Ok(button) = io.buttons.try_recv()
-            && button == Button::Home
-        {
-            output(&["-s", &serial, "shell", "input", "keyevent", "KEYCODE_HOME"])?;
+        if let Ok(button) = io.buttons.try_recv() {
+            let key = match button {
+                Button::Home => "KEYCODE_HOME",
+                Button::Back => "KEYCODE_BACK",
+                Button::Recents => "KEYCODE_APP_SWITCH",
+            };
+            output(&["-s", serial, "shell", "input", "keyevent", key])?;
         }
         match io.touches.try_recv() {
             Ok(frame) => {
                 let active = frame.iter().find(|c| c.touching);
                 if let Some(c) = active {
                     if down.is_none() {
-                        down = Some((*c, std::time::Instant::now()));
+                        down = Some((*c, Instant::now()));
                     }
                 } else if let Some((start, at)) = down.take() {
                     let end = frame
@@ -325,10 +773,10 @@ fn session(io: &mut DeviceIo) -> Result<(), String> {
                         .find(|c| c.identity == start.identity)
                         .copied()
                         .unwrap_or(start);
-                    let current_size = active_viewport(&serial)
+                    let current_size = active_viewport(serial)
                         .map(|(_, size)| size)
                         .unwrap_or(size);
-                    gesture(&serial, &start, &end, current_size, at.elapsed())?;
+                    gesture(serial, &start, &end, current_size, at.elapsed())?;
                 }
             }
             Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
@@ -341,29 +789,124 @@ fn session(io: &mut DeviceIo) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use mv_touch::DevicePoint;
+
     #[test]
-    fn selects_only_usb_devices() {
+    fn selects_usb_and_wifi_devices_cleanly() {
         let list = concat!(
             "* daemon not running; starting now at tcp:5037\n",
             "* daemon started successfully\n",
             "List of devices attached\n",
             "R5CW70YRZKZ            device usb:1048576X product:b5qxeea model:SM_F731B device:b5q transport_id:79\n",
-            "R5CT1234ABC            device product:p model:m transport_id:2\n",
-            "192.168.1.50:5555      device product:p model:m\n",
+            "192.168.1.50:5555      device product:p model:Pixel_9\n",
             "adb-R5C-xyz._adb-tls-connect._tcp\tdevice\n",
             "emulator-5554          device\n",
             "UNTRUSTED              unauthorized usb:2\n",
         );
-        assert_eq!(super::usb_devices(list), ["R5CW70YRZKZ", "R5CT1234ABC"]);
-        assert!(super::has_unauthorized_usb(list));
+
+        let usb_only = AndroidConfig::default();
+        assert_eq!(select_device(list, &usb_only).unwrap(), "R5CW70YRZKZ");
+
+        let parsed = parse_devices(list);
+        assert_eq!(parsed[0].model.as_deref(), Some("SM F731B"));
+        assert!(!parsed[0].is_wifi);
+        assert!(parsed[1].is_wifi);
+        assert_eq!(parsed[1].model.as_deref(), Some("Pixel 9"));
+
+        let wifi_selected = AndroidConfig {
+            include_wifi: true,
+            selected_serial: Some("192.168.1.50:5555".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            select_device(list, &wifi_selected).unwrap(),
+            "192.168.1.50:5555"
+        );
     }
 
     #[test]
     fn selects_active_foldable_screen() {
         let input = "Viewport INTERNAL: displayId=1, uniqueId=local:11, logicalFrame=[0, 0, 1080, 1920], isActive=[0]\nViewport INTERNAL: displayId=0, uniqueId=local:22, logicalFrame=[0, 0, 748, 654], isActive=[1]";
         assert_eq!(
-            super::parse_active_viewport(input),
+            parse_active_viewport(input),
             Some(("22".into(), (748, 654)))
         );
+    }
+
+    #[test]
+    fn encodes_control_frames_and_parses_video_config() {
+        let contacts = [
+            Contact {
+                identity: 0,
+                touching: true,
+                pos: DevicePoint {
+                    x: 0x1234,
+                    y: 0xABCD,
+                },
+            },
+            Contact {
+                identity: 1,
+                touching: false,
+                pos: DevicePoint { x: 0, y: 65535 },
+            },
+        ];
+        let encoded = encode_touch_frame(&contacts);
+        assert_eq!(
+            encoded,
+            vec![
+                CMD_TOUCH_FRAME,
+                2,
+                0,
+                1,
+                0x12,
+                0x34,
+                0xAB,
+                0xCD,
+                1,
+                0,
+                0x00,
+                0x00,
+                0xFF,
+                0xFF
+            ]
+        );
+        assert_eq!(encode_key_event(Button::Back), [CMD_KEY_EVENT, 0, 0, 0, 4]);
+
+        let mut cfg_bytes = Vec::new();
+        cfg_bytes.extend_from_slice(&1080u32.to_be_bytes());
+        cfg_bytes.extend_from_slice(&2640u32.to_be_bytes());
+        cfg_bytes.extend_from_slice(&784u32.to_be_bytes());
+        cfg_bytes.extend_from_slice(&1920u32.to_be_bytes());
+        cfg_bytes.push(1);
+        let cfg = VideoConfig::from_bytes(&cfg_bytes).unwrap();
+        assert_eq!(
+            cfg,
+            VideoConfig {
+                logical_width: 1080,
+                logical_height: 2640,
+                enc_width: 784,
+                enc_height: 1920,
+                rotation: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn reads_framed_agent_packet() {
+        let mut raw = Vec::new();
+        raw.push(MSG_VIDEO_DATA);
+        raw.extend_from_slice(&4u32.to_be_bytes());
+        raw.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
+        let mut cursor = std::io::Cursor::new(raw);
+        let (kind, payload) = read_agent_packet(&mut cursor).unwrap();
+        assert_eq!(kind, MSG_VIDEO_DATA);
+        assert_eq!(payload, vec![0x00, 0x00, 0x00, 0x01]);
+    }
+
+    #[test]
+    fn olyvexis_forward_url_format() {
+        assert_eq!(olyvexis_url(OLYVEXIS_DEFAULT_PORT), "http://127.0.0.1:8765");
+        assert_eq!(olyvexis_url(9000), "http://127.0.0.1:9000");
     }
 }
