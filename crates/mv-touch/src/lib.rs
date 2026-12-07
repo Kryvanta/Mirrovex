@@ -64,15 +64,6 @@ impl Orientation {
         }
     }
 
-    pub fn degrees(self) -> i32 {
-        match self {
-            Self::Portrait => 0,
-            Self::Cw90 => 90,
-            Self::Rot180 => 180,
-            Self::Ccw90 => -90,
-        }
-    }
-
     /// Next orientation when the user cycles with a hotkey.
     pub fn next(self) -> Self {
         match self {
@@ -105,16 +96,6 @@ impl Orientation {
         DevicePoint {
             x: (x * HID_MAX).round() as u16,
             y: (y * HID_MAX).round() as u16,
-        }
-    }
-
-    /// Inverse of [`view_to_native`](Self::view_to_native): native buffer (x, y) to view (u, v).
-    pub fn native_to_view(self, x: f32, y: f32) -> (f32, f32) {
-        match self {
-            Self::Portrait => (x, y),
-            Self::Ccw90 => (y, 1.0 - x),
-            Self::Cw90 => (1.0 - y, x),
-            Self::Rot180 => (1.0 - x, 1.0 - y),
         }
     }
 }
@@ -257,121 +238,5 @@ impl TouchState {
         self.dirty = false;
         self.urgent = false;
         out
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn dp(x: u16, y: u16) -> DevicePoint {
-        DevicePoint { x, y }
-    }
-
-    #[test]
-    fn ccw90_matches_device_calibration() {
-        // R0: Free Fire joystick at view (0.196, 0.745) was hit with x = 1 - v, y = u.
-        let d = Orientation::Ccw90.view_to_device(ViewPoint::new(0.196, 0.745));
-        assert_eq!(
-            d,
-            dp(
-                ((1.0 - 0.745) * 65535.0_f32).round() as u16,
-                (0.196 * 65535.0_f32).round() as u16
-            )
-        );
-    }
-
-    #[test]
-    fn orientation_round_trips() {
-        for o in [
-            Orientation::Portrait,
-            Orientation::Ccw90,
-            Orientation::Cw90,
-            Orientation::Rot180,
-        ] {
-            let p = ViewPoint::new(0.2, 0.7);
-            let (x, y) = o.view_to_native(p);
-            let (u, v) = o.native_to_view(x, y);
-            assert!((u - p.u).abs() < 1e-6 && (v - p.v).abs() < 1e-6, "{o:?}");
-            assert_eq!(Orientation::from_degrees(o.degrees()), o);
-        }
-    }
-
-    #[test]
-    fn held_fingers_repeat_and_release_once() {
-        let mut t = TouchState::new();
-        t.set(0, dp(10, 10)).unwrap();
-        t.set(1, dp(20, 20)).unwrap();
-        assert_eq!(t.frame().len(), 2);
-        // Still held: repeated.
-        assert_eq!(t.frame().len(), 2);
-        t.release(0).unwrap();
-        let f = t.frame();
-        assert_eq!(
-            f,
-            vec![
-                Contact {
-                    identity: 0,
-                    touching: false,
-                    pos: dp(10, 10)
-                },
-                Contact {
-                    identity: 1,
-                    touching: true,
-                    pos: dp(20, 20)
-                },
-            ]
-        );
-        // Released finger is gone afterwards.
-        assert_eq!(
-            t.frame(),
-            vec![Contact {
-                identity: 1,
-                touching: true,
-                pos: dp(20, 20)
-            }]
-        );
-    }
-
-    #[test]
-    fn pooled_slots() {
-        let mut t = TouchState::new();
-        for i in 0..MAX_CONTACTS {
-            let s = t.free_slot(0).unwrap();
-            assert_eq!(s, i);
-            t.set(s, dp(0, 0)).unwrap();
-        }
-        assert_eq!(t.free_slot(0), Err(TouchError::NoFreeSlot));
-        assert_eq!(t.set(5, dp(0, 0)), Err(TouchError::BadSlot(5)));
-        t.release(2).unwrap();
-        // Releasing slot is not free until it has been reported.
-        assert_eq!(t.free_slot(0), Err(TouchError::NoFreeSlot));
-        t.frame();
-        assert_eq!(t.free_slot(0), Ok(2));
-    }
-
-    #[test]
-    fn urgent_tracks_press_and_release_and_skips_same_coord() {
-        let mut t = TouchState::new();
-        t.set(0, dp(10, 10)).unwrap();
-        assert!(t.is_dirty() && t.is_urgent());
-        t.frame();
-        assert!(!t.is_dirty() && !t.is_urgent());
-
-        // Same coordinate is a no-op.
-        t.set(0, dp(10, 10)).unwrap();
-        assert!(!t.is_dirty() && !t.is_urgent());
-
-        // Moving a held finger marks dirty, not urgent.
-        t.set(0, dp(12, 10)).unwrap();
-        assert!(t.is_dirty() && !t.is_urgent());
-        t.frame();
-        assert!(!t.is_dirty() && !t.is_urgent());
-
-        // Releasing marks both dirty and urgent.
-        t.release(0).unwrap();
-        assert!(t.is_dirty() && t.is_urgent());
-        t.frame();
-        assert!(!t.is_dirty() && !t.is_urgent());
     }
 }

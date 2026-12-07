@@ -9,7 +9,6 @@ import android.media.MediaFormat;
 import android.net.LocalServerSocket;
 import android.net.LocalSocket;
 import android.os.Build;
-import android.os.Bundle;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.SystemClock;
@@ -41,7 +40,6 @@ public final class Agent {
 
     private static final int CMD_TOUCH_FRAME = 1;
     private static final int CMD_KEY_EVENT = 2;
-    private static final int CMD_REQUEST_KEYFRAME = 3;
 
     private static final int DISPLAY_TYPE_INTERNAL = 1;
     private static final int DISPLAY_STATE_ON = 2;
@@ -66,7 +64,13 @@ public final class Agent {
     private volatile DisplaySpec activeDisplay = new DisplaySpec(0, 1080, 1920, 0, 0);
 
     // Input state (accessed from control thread and cleaned up on shutdown)
+    private static final int MAX_POINTERS = 16;
     private final LinkedHashMap<Integer, float[]> activePointers = new LinkedHashMap<>();
+    private final List<TouchInput> touchFrameScratch = new ArrayList<>(MAX_POINTERS);
+    private final LinkedHashMap<Integer, TouchInput> incomingScratch = new LinkedHashMap<>();
+    private final List<Integer> releaseScratch = new ArrayList<>(MAX_POINTERS);
+    private MotionEvent.PointerProperties[] propsScratch = new MotionEvent.PointerProperties[MAX_POINTERS];
+    private MotionEvent.PointerCoords[] coordsScratch = new MotionEvent.PointerCoords[MAX_POINTERS];
     private long touchDownTime = 0;
 
     private Object inputManagerObj;
@@ -76,6 +80,14 @@ public final class Agent {
     private Object displayManagerGlobal;
     private Method getDisplayIdsMethod;
     private Method getDisplayInfoMethod;
+
+    private Class<?> cachedDisplayInfoClass;
+    private Field fieldType;
+    private Field fieldState;
+    private Field fieldLogicalWidth;
+    private Field fieldLogicalHeight;
+    private Field fieldRotation;
+    private Field fieldLayerStack;
 
     private static final class DisplaySpec {
         final int displayId;
@@ -106,6 +118,14 @@ public final class Agent {
         this.maxSize = maxSize;
         this.bitRate = bitRate;
         this.frameRate = frameRate;
+        for (int i = 0; i < MAX_POINTERS; i++) {
+            MotionEvent.PointerProperties p = new MotionEvent.PointerProperties();
+            p.toolType = MotionEvent.TOOL_TYPE_FINGER;
+            propsScratch[i] = p;
+            MotionEvent.PointerCoords c = new MotionEvent.PointerCoords();
+            c.size = 1.0f;
+            coordsScratch[i] = c;
+        }
     }
 
     public static void main(String[] args) {
@@ -191,12 +211,12 @@ public final class Agent {
                 if (info == null) {
                     continue;
                 }
-                int type = readIntField(info, "type", -1);
-                int state = readIntField(info, "state", Display.STATE_UNKNOWN);
-                int w = readIntField(info, "logicalWidth", 0);
-                int h = readIntField(info, "logicalHeight", 0);
-                int rot = readIntField(info, "rotation", 0);
-                int layerStack = readIntField(info, "layerStack", 0);
+                int type = readDisplayInt(info, 0, -1);
+                int state = readDisplayInt(info, 1, Display.STATE_UNKNOWN);
+                int w = readDisplayInt(info, 2, 0);
+                int h = readDisplayInt(info, 3, 0);
+                int rot = readDisplayInt(info, 4, 0);
+                int layerStack = readDisplayInt(info, 5, 0);
                 if (w <= 0 || h <= 0) {
                     continue;
                 }
@@ -222,12 +242,56 @@ public final class Agent {
         return fallback;
     }
 
-    private static int readIntField(Object target, String name, int defVal) {
+    private int readDisplayInt(Object target, int slot, int defVal) {
+        Class<?> cls = target.getClass();
+        if (cachedDisplayInfoClass != cls) {
+            cachedDisplayInfoClass = cls;
+            fieldType = findField(cls, "type");
+            fieldState = findField(cls, "state");
+            fieldLogicalWidth = findField(cls, "logicalWidth");
+            fieldLogicalHeight = findField(cls, "logicalHeight");
+            fieldRotation = findField(cls, "rotation");
+            fieldLayerStack = findField(cls, "layerStack");
+        }
+        Field f;
+        switch (slot) {
+            case 0:
+                f = fieldType;
+                break;
+            case 1:
+                f = fieldState;
+                break;
+            case 2:
+                f = fieldLogicalWidth;
+                break;
+            case 3:
+                f = fieldLogicalHeight;
+                break;
+            case 4:
+                f = fieldRotation;
+                break;
+            case 5:
+                f = fieldLayerStack;
+                break;
+            default:
+                f = null;
+                break;
+        }
+        if (f == null) {
+            return defVal;
+        }
         try {
-            Field f = target.getClass().getField(name);
             return f.getInt(target);
         } catch (Throwable ignored) {
             return defVal;
+        }
+    }
+
+    private static Field findField(Class<?> cls, String name) {
+        try {
+            return cls.getField(name);
+        } catch (Throwable ignored) {
+            return null;
         }
     }
 
@@ -256,18 +320,42 @@ public final class Agent {
             int encH = enc[1];
 
             MediaCodec mc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
+            Surface surface = null;
             try {
-                mc.configure(createVideoFormat(encW, encH, true), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
-            } catch (Exception e) {
-                mc.reset();
-                mc.configure(createVideoFormat(encW, encH, false), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+                try {
+                    mc.configure(createVideoFormat(encW, encH, true), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+                } catch (Exception e) {
+                    mc.reset();
+                    mc.configure(createVideoFormat(encW, encH, false), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+                }
+                surface = mc.createInputSurface();
+                createMirrorSurface(spec, encW, encH, surface);
+                sendVideoConfig(spec.logicalWidth, spec.logicalHeight, encW, encH, spec.rotation);
+                mc.start();
+            } catch (Throwable t) {
+                if (virtualDisplay != null) {
+                    try {
+                        virtualDisplay.release();
+                    } catch (Throwable ignored) {
+                    }
+                    virtualDisplay = null;
+                }
+                if (legacyDisplayToken != null) {
+                    destroyLegacyDisplay(legacyDisplayToken);
+                    legacyDisplayToken = null;
+                }
+                if (surface != null) {
+                    try {
+                        surface.release();
+                    } catch (Throwable ignored) {
+                    }
+                }
+                try {
+                    mc.release();
+                } catch (Throwable ignored) {
+                }
+                throw t;
             }
-            Surface surface = mc.createInputSurface();
-            createMirrorSurface(spec, encW, encH, surface);
-
-            sendVideoConfig(spec.logicalWidth, spec.logicalHeight, encW, encH, spec.rotation);
-
-            mc.start();
             codec = mc;
             encoderSurface = surface;
 
@@ -531,7 +619,7 @@ public final class Agent {
                 cmd = in.readUnsignedByte();
                 if (cmd == CMD_TOUCH_FRAME) {
                     int count = in.readUnsignedByte();
-                    List<TouchInput> touches = new ArrayList<>(count);
+                    touchFrameScratch.clear();
                     DisplaySpec spec = activeDisplay;
                     float maxX = Math.max(1, spec.logicalWidth - 1);
                     float maxY = Math.max(1, spec.logicalHeight - 1);
@@ -542,14 +630,12 @@ public final class Agent {
                         int rawY = in.readUnsignedShort();
                         float px = (rawX / 65535.0f) * maxX;
                         float py = (rawY / 65535.0f) * maxY;
-                        touches.add(new TouchInput(id, touching, px, py));
+                        touchFrameScratch.add(new TouchInput(id, touching, px, py));
                     }
-                    handleTouchFrame(touches, spec.displayId);
+                    handleTouchFrame(touchFrameScratch, spec.displayId);
                 } else if (cmd == CMD_KEY_EVENT) {
                     int keyCode = in.readInt();
                     injectKey(activeDisplay.displayId, keyCode);
-                } else if (cmd == CMD_REQUEST_KEYFRAME) {
-                    requestKeyFrame();
                 } else {
                     System.err.println("mirrovex-agent unknown command: " + cmd);
                     break;
@@ -561,19 +647,6 @@ public final class Agent {
             } catch (Throwable t) {
                 System.err.println("mirrovex-agent control error: " + t);
             }
-        }
-    }
-
-    private void requestKeyFrame() {
-        MediaCodec mc = codec;
-        if (mc == null) {
-            return;
-        }
-        try {
-            Bundle b = new Bundle();
-            b.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0);
-            mc.setParameters(b);
-        } catch (Throwable ignored) {
         }
     }
 
@@ -593,9 +666,9 @@ public final class Agent {
 
     private void handleTouchFrame(List<TouchInput> frame, int displayId) {
         long now = SystemClock.uptimeMillis();
-        LinkedHashMap<Integer, TouchInput> incoming = new LinkedHashMap<>();
+        incomingScratch.clear();
         for (TouchInput t : frame) {
-            incoming.put(t.id, t);
+            incomingScratch.put(t.id, t);
         }
 
         // 1. Newly pressed pointers
@@ -630,19 +703,19 @@ public final class Agent {
         }
 
         // 3. Released pointers (explicitly touching == false or omitted from frame)
-        List<Integer> toRelease = new ArrayList<>();
+        releaseScratch.clear();
         for (Map.Entry<Integer, float[]> entry : activePointers.entrySet()) {
             int id = entry.getKey();
-            TouchInput t = incoming.get(id);
+            TouchInput t = incomingScratch.get(id);
             if (t == null) {
-                toRelease.add(id);
+                releaseScratch.add(id);
             } else if (!t.touching) {
                 entry.getValue()[0] = t.x;
                 entry.getValue()[1] = t.y;
-                toRelease.add(id);
+                releaseScratch.add(id);
             }
         }
-        for (int id : toRelease) {
+        for (int id : releaseScratch) {
             if (!activePointers.containsKey(id)) {
                 continue;
             }
@@ -680,26 +753,42 @@ public final class Agent {
         return 0;
     }
 
+    private void ensurePointerScratch(int count) {
+        if (propsScratch.length >= count) {
+            return;
+        }
+        MotionEvent.PointerProperties[] newProps = new MotionEvent.PointerProperties[count];
+        MotionEvent.PointerCoords[] newCoords = new MotionEvent.PointerCoords[count];
+        System.arraycopy(propsScratch, 0, newProps, 0, propsScratch.length);
+        System.arraycopy(coordsScratch, 0, newCoords, 0, coordsScratch.length);
+        for (int i = propsScratch.length; i < count; i++) {
+            MotionEvent.PointerProperties p = new MotionEvent.PointerProperties();
+            p.toolType = MotionEvent.TOOL_TYPE_FINGER;
+            newProps[i] = p;
+            MotionEvent.PointerCoords c = new MotionEvent.PointerCoords();
+            c.size = 1.0f;
+            newCoords[i] = c;
+        }
+        propsScratch = newProps;
+        coordsScratch = newCoords;
+    }
+
     private void injectMotion(int displayId, int action, long eventTime) {
         int count = activePointers.size();
         if (count == 0) {
             return;
         }
-        MotionEvent.PointerProperties[] props = new MotionEvent.PointerProperties[count];
-        MotionEvent.PointerCoords[] coords = new MotionEvent.PointerCoords[count];
+        ensurePointerScratch(count);
+        float pressure = (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) ? 0.0f : 1.0f;
         int i = 0;
         for (Map.Entry<Integer, float[]> entry : activePointers.entrySet()) {
-            MotionEvent.PointerProperties p = new MotionEvent.PointerProperties();
+            MotionEvent.PointerProperties p = propsScratch[i];
             p.id = entry.getKey();
-            p.toolType = MotionEvent.TOOL_TYPE_FINGER;
-            props[i] = p;
 
-            MotionEvent.PointerCoords c = new MotionEvent.PointerCoords();
+            MotionEvent.PointerCoords c = coordsScratch[i];
             c.x = entry.getValue()[0];
             c.y = entry.getValue()[1];
-            c.pressure = (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) ? 0.0f : 1.0f;
-            c.size = 1.0f;
-            coords[i] = c;
+            c.pressure = pressure;
             i++;
         }
         long down = touchDownTime > 0 ? touchDownTime : eventTime;
@@ -708,8 +797,8 @@ public final class Agent {
                 eventTime,
                 action,
                 count,
-                props,
-                coords,
+                propsScratch,
+                coordsScratch,
                 0,
                 0,
                 1.0f,

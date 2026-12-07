@@ -40,7 +40,9 @@ fn system_font() -> Option<Vec<u8>> {
 }
 
 fn mono_font() -> Option<Vec<u8>> {
-    if cfg!(target_os = "macos") {
+    if cfg!(windows) {
+        std::fs::read("C:\\Windows\\Fonts\\consola.ttf").ok()
+    } else if cfg!(target_os = "macos") {
         std::fs::read("/System/Library/Fonts/SFNSMono.ttf").ok()
     } else {
         None
@@ -49,19 +51,19 @@ fn mono_font() -> Option<Vec<u8>> {
 
 // Pure Dark tokens shared with Trilith, Olyvexis, iDesk and Vexlin.
 pub const PAGE: egui::Color32 = egui::Color32::from_rgb(0x00, 0x00, 0x00);
-pub const CARD: egui::Color32 = egui::Color32::from_rgb(0x10, 0x10, 0x10);
+const CARD: egui::Color32 = egui::Color32::from_rgb(0x10, 0x10, 0x10);
 pub const RAISED: egui::Color32 = egui::Color32::from_rgb(0x21, 0x21, 0x21);
-pub const CONTROL: egui::Color32 = egui::Color32::from_rgb(0x29, 0x29, 0x29);
+const CONTROL: egui::Color32 = egui::Color32::from_rgb(0x29, 0x29, 0x29);
 pub const HAIRLINE: egui::Color32 = egui::Color32::from_rgb(0x26, 0x26, 0x26);
 pub const ACCENT: egui::Color32 = egui::Color32::from_rgb(0x0A, 0x84, 0xFF);
 pub const ACCENT_LIGHT: egui::Color32 = egui::Color32::from_rgb(0x40, 0x9C, 0xFF);
 pub const GOOD: egui::Color32 = egui::Color32::from_rgb(0x30, 0xD1, 0x58);
 pub const WARN: egui::Color32 = egui::Color32::from_rgb(0xFF, 0x9F, 0x0A);
 pub const BAD: egui::Color32 = egui::Color32::from_rgb(0xFF, 0x45, 0x3A);
-pub const DIM: egui::Color32 = egui::Color32::from_rgb(0xAB, 0xAB, 0xAB);
+const DIM: egui::Color32 = egui::Color32::from_rgb(0xAB, 0xAB, 0xAB);
 /// Radius scale (points): small controls, sections/windows, cards.
 pub const R_SMALL: u8 = 8;
-pub const R_SECTION: u8 = 16;
+const R_SECTION: u8 = 16;
 pub const R_CARD: u8 = 22;
 
 fn pure_dark() -> egui::Visuals {
@@ -110,10 +112,15 @@ fn setup_style(ctx: &egui::Context) {
         fonts
             .font_data
             .insert("system".into(), Arc::new(egui::FontData::from_owned(bytes)));
-        for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+        fonts
+            .families
+            .entry(egui::FontFamily::Proportional)
+            .or_default()
+            .insert(0, "system".into());
+        if !cfg!(windows) {
             fonts
                 .families
-                .entry(family)
+                .entry(egui::FontFamily::Monospace)
                 .or_default()
                 .insert(0, "system".into());
         }

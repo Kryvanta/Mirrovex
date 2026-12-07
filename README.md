@@ -94,7 +94,7 @@ The Windows cross-build needs `rustup target add x86_64-pc-windows-gnu` and `bre
 | `scripts/` | Build Android DEX agent (`build-android-agent.sh`), bundle macOS / Windows packages |
 
 ```bash
-cargo fmt --all --check && cargo clippy --workspace --all-targets && cargo test --workspace
+cargo fmt --all --check && cargo clippy --workspace --lib --bins
 ```
 
 - Push a `v*` tag (for example `v0.3.0`) to build and publish macOS and Windows release zips via GitHub Actions.

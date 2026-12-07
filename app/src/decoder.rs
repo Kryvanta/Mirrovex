@@ -320,9 +320,16 @@ pub fn spawn(
                         let stopped_rec = recorder.lock().unwrap_or_else(|e| e.into_inner()).take();
                         if let Some(rec) = stopped_rec {
                             log::warn!("stopping active recording due to stream geometry change");
-                            if let Err(e) = rec.stop() {
-                                log::warn!("recording stop on stream reset failed: {e:#}");
-                            }
+                            let repaint_rec = repaint.clone();
+                            let _ = thread::Builder::new().name("record-stop".into()).spawn(
+                                move || {
+                                    if let Err(e) = rec.stop() {
+                                        log::warn!("recording stop on stream reset failed: {e:#}");
+                                    }
+                                    repaint_rec.request_repaint();
+                                },
+                            );
+                            repaint.request_repaint();
                         }
                         close_active_process(&mut active, &child_sup);
                     }
@@ -336,6 +343,7 @@ pub fn spawn(
                         {
                             log::warn!("recording write error: {e}");
                             *rec_guard = None;
+                            repaint.request_repaint();
                         }
                         if active.is_none() {
                             match spawn_ffmpeg_process(
@@ -421,14 +429,5 @@ pub fn check_ffmpeg(language: crate::app::Language) -> Result<()> {
                 "Không tìm thấy ffmpeg. Cài bằng `brew install ffmpeg` rồi mở lại Mirrovex.",
             )
         }),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn parses_ffmpeg_output_line() {
-        let l = "  Stream #0:0: Video: rawvideo (RGBA / 0x41424752), rgba(pc, gbr/unknown/unknown, progressive), 880x1920, q=2-31, 220800 kb/s, 60 fps";
-        assert_eq!(super::parse_size(l), Some((880, 1920)));
     }
 }

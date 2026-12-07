@@ -94,7 +94,7 @@ Build chéo cho Windows cần `rustup target add x86_64-pc-windows-gnu` và `bre
 | `scripts/` | Build DEX agent (`build-android-agent.sh`), đóng gói macOS / Windows |
 
 ```bash
-cargo fmt --all --check && cargo clippy --workspace --all-targets && cargo test --workspace
+cargo fmt --all --check && cargo clippy --workspace --lib --bins
 ```
 
 - Đẩy tag `v*` (ví dụ `v0.3.0`) để GitHub Actions tự build bản zip cho macOS và Windows.

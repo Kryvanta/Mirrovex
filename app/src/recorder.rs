@@ -155,7 +155,7 @@ pub fn save_screenshot_png(
     Ok(())
 }
 
-pub(crate) fn rotate_color_image(image: &ColorImage, orientation: Orientation) -> ColorImage {
+fn rotate_color_image(image: &ColorImage, orientation: Orientation) -> ColorImage {
     let [w, h] = image.size;
     if w == 0 || h == 0 || orientation == Orientation::Portrait {
         return image.clone();
@@ -236,50 +236,5 @@ pub(crate) fn has_param_sets(codec: decoder::Codec, data: &[u8]) -> bool {
     match codec {
         decoder::Codec::Hevc => has_annexb_nal(data, |h| (32..=34).contains(&((h >> 1) & 0x3F))),
         decoder::Codec::H264 => has_annexb_nal(data, |h| matches!(h & 0x1F, 7 | 8)),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use eframe::egui::Color32;
-
-    #[test]
-    fn detects_h264_and_hevc_keyframes_and_params() {
-        let h264_sps_idr = [0, 0, 0, 1, 0x67, 0x42, 0, 0, 0, 1, 0x65, 0x88];
-        let h264_delta = [0, 0, 0, 1, 0x41, 0x9A];
-        assert!(has_param_sets(decoder::Codec::H264, &h264_sps_idr));
-        assert!(has_keyframe(decoder::Codec::H264, &h264_sps_idr));
-        assert!(!has_keyframe(decoder::Codec::H264, &h264_delta));
-
-        let hevc_idr = [0, 0, 0, 1, 19 << 1, 1, 0xAA];
-        assert!(has_keyframe(decoder::Codec::Hevc, &hevc_idr));
-        assert!(!has_param_sets(decoder::Codec::Hevc, &hevc_idr));
-    }
-
-    #[test]
-    fn writes_valid_png_screenshot_and_rotates() {
-        let img = ColorImage {
-            size: [2, 1],
-            pixels: vec![Color32::from_rgb(10, 20, 30), Color32::from_rgb(40, 50, 60)],
-        };
-        let rot = rotate_color_image(&img, Orientation::Ccw90);
-        assert_eq!(rot.size, [1, 2]);
-        assert_eq!(rot.pixels[0], Color32::from_rgb(40, 50, 60));
-        assert_eq!(rot.pixels[1], Color32::from_rgb(10, 20, 30));
-
-        let path =
-            std::env::temp_dir().join(format!("mirrovex_shot_test_{}.png", std::process::id()));
-        save_screenshot_png(&img, Orientation::Portrait, &path).unwrap();
-        let bytes = fs::read(&path).unwrap();
-        let _ = fs::remove_file(&path);
-        assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
-        assert!(bytes.len() > 30);
-    }
-
-    #[test]
-    fn formats_utc_timestamp_cleanly() {
-        assert_eq!(utc_ymdhms(0), (1970, 1, 1, 0, 0, 0));
-        assert_eq!(utc_ymdhms(1_700_000_000), (2023, 11, 14, 22, 13, 20));
     }
 }

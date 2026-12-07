@@ -12,8 +12,14 @@ use std::{
 
 const KEEP: usize = 400;
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct LogLines(Arc<Mutex<VecDeque<(log::Level, String)>>>);
+
+impl Default for LogLines {
+    fn default() -> Self {
+        Self(Arc::new(Mutex::new(VecDeque::with_capacity(KEEP))))
+    }
+}
 
 impl LogLines {
     pub fn snapshot(&self) -> Vec<(log::Level, String)> {

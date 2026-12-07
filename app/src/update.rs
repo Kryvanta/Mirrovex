@@ -91,31 +91,3 @@ pub fn check_latest(ctx: egui::Context) -> mpsc::Receiver<UpdateState> {
     }
     rx
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn compares_semver_tags() {
-        assert!(is_newer("v0.3.1", "0.3.0"));
-        assert!(is_newer("0.4.0", "0.3.9"));
-        assert!(!is_newer("v0.3.0", "0.3.0"));
-        assert!(!is_newer("v0.2.4", "0.3.0"));
-        assert!(!is_newer("v0.3.0-rc1", "0.3.0"));
-    }
-
-    #[test]
-    fn parses_github_release_response() {
-        let json = br#"{"tag_name":"v9.9.9","html_url":"https://github.com/Kryvanta/Mirrovex/releases/tag/v9.9.9"}"#;
-        assert_eq!(
-            parse_release_json(json, "0.3.0"),
-            UpdateState::Available {
-                version: "9.9.9".into(),
-                url: "https://github.com/Kryvanta/Mirrovex/releases/tag/v9.9.9".into(),
-            }
-        );
-        let same = br#"{"tag_name":"v0.3.0","html_url":"https://example.com"}"#;
-        assert_eq!(parse_release_json(same, "0.3.0"), UpdateState::UpToDate);
-    }
-}

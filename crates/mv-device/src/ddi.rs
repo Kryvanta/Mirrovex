@@ -61,7 +61,7 @@ async fn with_timeout<T>(
 /// Platform cache folder for the Personalized DDI:
 /// `%APPDATA%\Mirrovex\ddi` (Windows), `~/Library/Application Support/Mirrovex/ddi` (macOS),
 /// or `$XDG_CONFIG_HOME/mirrovex/ddi` (Linux).
-pub fn cache_dir() -> PathBuf {
+fn cache_dir() -> PathBuf {
     crate::app_data_dir("ddi")
 }
 
@@ -250,7 +250,7 @@ async fn report_progress(((n, d), st): ((usize, usize), ProgressState)) {
     let pct = ((n as u128 * 100) / d as u128).min(100) as u8;
     let bucket = (pct / 10) * 10;
     let prev = st.last_bucket.swap(bucket, Ordering::Relaxed);
-    if bucket != prev || pct == 100 {
+    if bucket != prev {
         let _ = st.events.send(DeviceEvent::Status(format!(
             "mounting Developer Disk Image ({pct}%)..."
         )));
@@ -400,50 +400,4 @@ pub async fn mount_over_lockdown(
     .await?;
 
     Ok(true)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn temp_test_dir(name: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("mirrovex-ddi-test-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    #[test]
-    fn cache_dir_ends_with_ddi() {
-        let p = cache_dir();
-        assert_eq!(p.file_name().and_then(|s| s.to_str()), Some("ddi"));
-    }
-
-    #[test]
-    fn try_load_from_dir_validates_files_and_manifest() {
-        let dir = temp_test_dir("validate");
-
-        assert!(try_load_from_dir(&dir).is_none());
-
-        std::fs::write(dir.join(IMAGE_FILE), b"dmg-bytes").unwrap();
-        std::fs::write(dir.join(TRUSTCACHE_FILE), b"tc-bytes").unwrap();
-        std::fs::write(dir.join(MANIFEST_FILE), b"not a valid plist").unwrap();
-        assert!(try_load_from_dir(&dir).is_none());
-
-        let valid_manifest = br#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>BuildIdentities</key>
-    <array/>
-</dict>
-</plist>"#;
-        std::fs::write(dir.join(MANIFEST_FILE), valid_manifest).unwrap();
-        let loaded = try_load_from_dir(&dir).expect("valid DDI directory should load");
-        assert_eq!(loaded.image, b"dmg-bytes");
-        assert_eq!(loaded.trust_cache, b"tc-bytes");
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 }

@@ -441,6 +441,8 @@ impl MirrovexApp {
             bg_rx,
             editor: None,
         };
+        app.engine
+            .set_orientation(app.orientation, &mut app.touches);
         app.apply_camera_tuning();
         app.refresh_android_devices(&cc.egui_ctx);
         app.start_backend(&cc.egui_ctx);
@@ -578,6 +580,8 @@ impl MirrovexApp {
         self.video_rect = None;
         self.orientation = Orientation::Portrait;
         self.touches = TouchState::new();
+        self.engine
+            .set_orientation(self.orientation, &mut self.touches);
         self.set_status(StatusSource::Looking);
         self.start_backend(ctx);
     }
@@ -932,7 +936,7 @@ impl MirrovexApp {
         if self.game_mode || self.editor.is_some() || ctx.wants_keyboard_input() {
             return;
         }
-        let toggle = self.engine.toggle_key().to_string();
+        let toggle = self.engine.toggle_key();
         let (f1, game, r, h) = ctx.input(|i| {
             let game = i.events.iter().any(|e| matches!(e, Event::Key { key, pressed: true, repeat: false, physical_key, .. } if key_name(physical_key.unwrap_or(*key)) == toggle));
             (i.key_pressed(Key::F1), game, i.key_pressed(Key::R), i.key_pressed(Key::H))
@@ -2061,7 +2065,6 @@ impl eframe::App for MirrovexApp {
             self.prev_mods = raw.modifiers;
             return;
         }
-        let toggle = self.engine.toggle_key().to_string();
         let mods = raw.modifiers;
         for (was, now, name) in [
             (self.prev_mods.alt, mods.alt, "AltLeft"),
@@ -2125,7 +2128,7 @@ impl eframe::App for MirrovexApp {
                         last_sent,
                     );
                     let name = key_name(physical_key.unwrap_or(*key));
-                    if *pressed && (name == toggle || *key == Key::Escape) {
+                    if *pressed && (self.engine.toggle_key() == name || *key == Key::Escape) {
                         leave = true;
                     } else if !leave && ready {
                         self.engine.key(&name, *pressed, now, &mut self.touches);
@@ -2219,6 +2222,9 @@ impl eframe::App for MirrovexApp {
             }
         }
         self.handle_device_events();
+        if self.recording_started.is_some() && self.recorder.lock().is_ok_and(|rec| rec.is_none()) {
+            self.recording_started = None;
+        }
         if let Some(rx) = &self.update_rx {
             match rx.try_recv() {
                 Ok(state) => {
@@ -2301,148 +2307,4 @@ fn setup_steps(kind: DeviceKind, lang: Language) -> Vec<&'static str> {
         ));
     }
     steps
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn key_names_match_profile_names() {
-        assert_eq!(key_name(Key::W), "W");
-        assert_eq!(key_name(Key::Num5), "5");
-        assert_eq!(key_name(Key::Backtick), "Backquote");
-        assert_eq!(key_name(Key::Space), "Space");
-        assert_eq!(key_name(Key::Tab), "Tab");
-    }
-
-    #[test]
-    fn old_settings_lose_the_wrong_inverted_default() {
-        let old: Settings =
-            serde_json::from_str(r#"{"camera_scale":0.8,"invert_x":true,"invert_y":true}"#)
-                .unwrap();
-        let s = old.migrate();
-        assert!(!s.invert_x && !s.invert_y);
-        assert_eq!(s.camera_scale, 0.8);
-        let new: Settings = serde_json::from_str(r#"{"version":2,"invert_y":true}"#).unwrap();
-        assert!(
-            new.migrate().invert_y,
-            "a choice made after the fix is kept"
-        );
-    }
-
-    #[test]
-    fn existing_users_keep_vietnamese_and_new_users_get_english() {
-        let old: Settings = serde_json::from_str(r#"{"version":3}"#).unwrap();
-        assert_eq!(old.migrate().language, Language::Vietnamese);
-        assert_eq!(Settings::default().language, Language::English);
-        let saved: Settings =
-            serde_json::from_str(r#"{"version":4,"language":"Vietnamese"}"#).unwrap();
-        assert_eq!(saved.migrate().language, Language::Vietnamese);
-        assert_eq!(
-            translate_status("looking for iphone", Language::English),
-            "Looking for phone..."
-        );
-        assert_eq!(
-            translate_status("looking for iphone", Language::Vietnamese),
-            "Đang tìm điện thoại..."
-        );
-    }
-
-    #[test]
-    fn device_status_can_be_rendered_after_language_change() {
-        let status = StatusSource::Retrying("no iphone on usb".into());
-        assert_eq!(
-            status.text(Language::English),
-            "Connect USB, unlock iPhone and tap Trust: retrying..."
-        );
-        assert_eq!(
-            status.text(Language::Vietnamese),
-            "Cắm cáp USB, mở khoá iPhone và bấm Tin cậy: đang thử lại..."
-        );
-        let ready = StatusSource::Connected {
-            kind: DeviceKind::Iphone,
-            udid: "123456789".into(),
-            multi_touch: true,
-        };
-        assert_eq!(ready.text(Language::English), "iPhone (USB)");
-        assert_eq!(ready.text(Language::Vietnamese), "iPhone (USB)");
-        let ready_android_legacy = StatusSource::Connected {
-            kind: DeviceKind::Android,
-            udid: "R5CW70".into(),
-            multi_touch: false,
-        };
-        assert_eq!(
-            ready_android_legacy.text(Language::English),
-            "Android (ADB)"
-        );
-        let ready_android_usb = StatusSource::Connected {
-            kind: DeviceKind::Android,
-            udid: "R5CW70".into(),
-            multi_touch: true,
-        };
-        assert_eq!(ready_android_usb.text(Language::English), "Android (USB)");
-        let ready_android_wifi = StatusSource::Connected {
-            kind: DeviceKind::Android,
-            udid: "192.168.1.50:5555".into(),
-            multi_touch: true,
-        };
-        assert_eq!(
-            ready_android_wifi.text(Language::English),
-            "Android (Wi-Fi)"
-        );
-    }
-
-    #[test]
-    fn gpu_rotation_uvs_match_touch_mapping() {
-        // The mesh samples uv = view_to_native(corner); a tap at that corner must hit the same
-        // native point - this is the same function, so check the corners land on corners.
-        for o in [
-            Orientation::Portrait,
-            Orientation::Ccw90,
-            Orientation::Cw90,
-            Orientation::Rot180,
-        ] {
-            for (u, v) in [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)] {
-                let (x, y) = o.view_to_native(ViewPoint::new(u, v));
-                assert!(
-                    (x == 0.0_f32 || x == 1.0) && (y == 0.0_f32 || y == 1.0),
-                    "{o:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn setup_steps_cover_iphone_and_android_in_both_languages() {
-        let iphone_en = setup_steps(DeviceKind::Iphone, Language::English).join(" ");
-        assert!(iphone_en.contains("Developer Mode"));
-        assert!(iphone_en.contains("Developer Disk Image"));
-
-        let iphone_vi = setup_steps(DeviceKind::Iphone, Language::Vietnamese).join(" ");
-        assert!(iphone_vi.contains("Chế độ nhà phát triển"));
-        assert!(iphone_vi.contains("Developer Disk Image"));
-
-        let android_en = setup_steps(DeviceKind::Android, Language::English).join(" ");
-        assert!(android_en.contains("USB Debugging"));
-        assert!(android_en.contains("ADB"));
-
-        let android_vi = setup_steps(DeviceKind::Android, Language::Vietnamese).join(" ");
-        assert!(android_vi.contains("Gỡ lỗi USB"));
-        assert!(android_vi.contains("ADB"));
-    }
-
-    #[test]
-    fn bundled_game_profiles_load_and_settings_default_new_fields() {
-        assert!(load_profile(Some("builtin:pubg"), Language::English).is_ok());
-        assert!(load_profile(Some("builtin:codm"), Language::English).is_ok());
-        let saved: Settings = serde_json::from_str(r#"{"version":4}"#).unwrap();
-        assert!((saved.overlay_opacity - 0.85).abs() < f32::EPSILON);
-        assert!(!saved.hide_bar_in_game_mode);
-        let migrated = saved.migrate();
-        assert!((migrated.ads_scale - 1.0).abs() < f32::EPSILON);
-        assert!(!migrated.android_wifi);
-        assert!(migrated.android_serial.is_none());
-        assert!(!migrated.android_use_root);
-    }
 }

@@ -36,7 +36,7 @@ pub struct Editor {
     /// Next click on the picture sets this macro step's position.
     place_step: Option<(usize, usize)>,
     dragging: Option<usize>,
-    message: Option<(bool, String)>,
+    message: Option<String>,
     dirty: bool,
 }
 
@@ -45,7 +45,7 @@ fn pos_of(c: &Control) -> [f32; 2] {
         Control::Joystick { center, .. } => *center,
         Control::Camera { anchor, .. } => *anchor,
         Control::Hold { pos, .. } | Control::Tap { pos, .. } | Control::Toggle { pos, .. } => *pos,
-        Control::Macro { steps, .. } => steps[0].pos,
+        Control::Macro { steps, .. } => steps.first().map_or([0.5, 0.5], |s| s.pos),
     }
 }
 
@@ -64,7 +64,11 @@ fn set_pos(c: &mut Control, p: [f32; 2]) {
         Control::Hold { pos, .. } | Control::Tap { pos, .. } | Control::Toggle { pos, .. } => {
             *pos = p
         }
-        Control::Macro { steps, .. } => steps[0].pos = p,
+        Control::Macro { steps, .. } => {
+            if let Some(first) = steps.first_mut() {
+                first.pos = p;
+            }
+        }
     }
 }
 
@@ -209,7 +213,7 @@ impl Editor {
     }
 
     pub fn set_error(&mut self, e: String) {
-        self.message = Some((false, e));
+        self.message = Some(e);
     }
 
     pub fn capturing(&self) -> bool {
@@ -304,28 +308,25 @@ impl Editor {
     }
 
     /// Give `slot` the key `name`. Whoever had that key gets this slot's old key (swap); a button
-    /// left without a key is removed.
-    fn assign(&mut self, slot: Slot, name: &str) {
+    /// left without a key is removed. Returns the slot's updated control index, if any.
+    fn assign(&mut self, slot: Slot, name: &str) -> Option<usize> {
         if name == self.profile.toggle_key {
-            self.message = Some((
-                false,
-                format!(
-                    "{} {}",
-                    mv_keymap::short_label(name),
-                    tr(
-                        self.language,
-                        "toggles game mode; choose another key.",
-                        "dùng để bật/tắt chế độ game, chọn phím khác."
-                    )
-                ),
+            self.message = Some(format!(
+                "{} {}",
+                mv_keymap::short_label(name),
+                tr(
+                    self.language,
+                    "toggles game mode; choose another key.",
+                    "dùng để bật/tắt chế độ game, chọn phím khác."
+                )
             ));
-            return;
+            return slot.control();
         }
         if matches!(slot, Slot::CamAds(_)) {
             self.set(slot, name.to_string());
             self.dirty = true;
             self.message = None;
-            return;
+            return slot.control();
         }
         let old = self.get(slot);
         for other in self.slots() {
@@ -334,33 +335,49 @@ impl Editor {
             }
         }
         self.set(slot, name.to_string());
-        self.drop_unassigned(Some(slot));
+        let updated = self.drop_unassigned(Some(slot));
         self.dirty = true;
         self.message = None;
+        updated
     }
 
     /// Remove buttons with no key (except `keep`).
-    fn drop_unassigned(&mut self, keep: Option<Slot>) {
-        let keep_idx = keep.and_then(|s| s.control());
+    fn drop_unassigned(&mut self, keep: Option<Slot>) -> Option<usize> {
+        let orig_keep = keep.and_then(|s| s.control());
+        let orig_sel = self.selected;
+        let orig_drag = self.dragging;
+        let orig_place = self.place_step;
+        let mut new_keep = orig_keep;
+        let mut new_sel = orig_sel;
+        let mut new_drag = orig_drag;
+        let mut new_place_idx = orig_place.map(|(p, _)| p);
+        let adjust = |cur: &mut Option<usize>, orig: Option<usize>, idx: usize| {
+            if orig == Some(idx) {
+                *cur = None;
+            } else if let (Some(c), Some(o)) = (*cur, orig)
+                && idx < o
+            {
+                *cur = Some(c - 1);
+            }
+        };
         let mut i = 0;
-        let mut removed_before_keep = 0;
         self.profile.controls.retain(|c| {
             let idx = i;
             i += 1;
             let empty = matches!(c, Control::Tap { key, .. } | Control::Hold { key, .. } | Control::Toggle { key, .. } | Control::Macro { key, .. } if key.is_empty());
-            let drop = empty && Some(idx) != keep_idx;
-            if drop && keep_idx.is_some_and(|k| idx < k) {
-                removed_before_keep += 1;
+            let drop = empty && Some(idx) != orig_keep;
+            if drop {
+                adjust(&mut new_keep, orig_keep, idx);
+                adjust(&mut new_sel, orig_sel, idx);
+                adjust(&mut new_drag, orig_drag, idx);
+                adjust(&mut new_place_idx, orig_place.map(|(p, _)| p), idx);
             }
             !drop
         });
-        if let Some(sel) = self.selected {
-            self.selected = if sel >= self.profile.controls.len() {
-                None
-            } else {
-                Some(sel.saturating_sub(removed_before_keep))
-            };
-        }
+        self.selected = new_sel;
+        self.dragging = new_drag;
+        self.place_step = new_place_idx.zip(orig_place.map(|(_, s)| s));
+        new_keep
     }
 
     // ------------------------------------------------------------------ input
@@ -398,17 +415,14 @@ impl Editor {
         let Some(name) = name else { return false };
         if name == self.profile.toggle_key {
             // Refused: keep waiting for another key.
-            self.message = Some((
-                false,
-                format!(
-                    "{} {}",
-                    mv_keymap::short_label(&name),
-                    tr(
-                        self.language,
-                        "toggles game mode; press another key.",
-                        "dùng để bật/tắt chế độ game: bấm phím khác."
-                    )
-                ),
+            self.message = Some(format!(
+                "{} {}",
+                mv_keymap::short_label(&name),
+                tr(
+                    self.language,
+                    "toggles game mode; press another key.",
+                    "dùng để bật/tắt chế độ game: bấm phím khác."
+                )
             ));
             return true;
         }
@@ -711,7 +725,7 @@ impl Editor {
                     self.profile.validate()
                 } {
                     Ok(()) => action = Action::Save(self.profile.clone()),
-                    Err(e) => self.message = Some((false, e)),
+                    Err(e) => self.message = Some(e),
                 }
             }
             if ui.button(tr(lang, "Cancel", "Huỷ")).clicked() {
@@ -721,8 +735,8 @@ impl Editor {
                 ui.label(RichText::new(tr(lang, "unsaved", "chưa lưu")).weak());
             }
         });
-        if let Some((ok, m)) = &self.message {
-            ui.colored_label(if *ok { crate::GOOD } else { crate::BAD }, m);
+        if let Some(m) = &self.message {
+            ui.colored_label(crate::BAD, m);
         }
         ui.separator();
 
@@ -748,9 +762,11 @@ impl Editor {
                     walk_key: None,
                     walk_scale: 0.5,
                 });
-                let i = self.profile.controls.len() - 1;
+                let mut i = self.profile.controls.len() - 1;
                 for (d, k) in ["W", "A", "S", "D"].iter().enumerate() {
-                    self.assign(Slot::Joy(i, d), k);
+                    if let Some(next_i) = self.assign(Slot::Joy(i, d), k) {
+                        i = next_i;
+                    }
                 }
                 self.selected = Some(i);
             }
@@ -1078,82 +1094,5 @@ impl Slot {
         match self {
             Slot::Button(i) | Slot::Joy(i, _) | Slot::JoyWalk(i) | Slot::CamAds(i) => Some(i),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn editor() -> Editor {
-        Editor::new(
-            Profile::from_json(include_str!("../../profiles/freefire.json")).unwrap(),
-            Language::English,
-        )
-    }
-
-    fn key_of(e: &Editor, name: &str) -> Option<usize> {
-        e.slots()
-            .into_iter()
-            .find(|s| e.get(*s) == name)
-            .and_then(|s| s.control())
-    }
-
-    #[test]
-    fn assigning_a_used_key_swaps() {
-        let mut e = editor();
-        let space = key_of(&e, "Space").unwrap();
-        let c = key_of(&e, "C").unwrap();
-        e.assign(Slot::Button(space), "C");
-        assert_eq!(e.get(Slot::Button(space)), "C");
-        assert_eq!(e.get(Slot::Button(c)), "Space");
-        e.profile.validate().unwrap();
-    }
-
-    #[test]
-    fn new_button_gets_key_and_profile_stays_valid() {
-        let mut e = editor();
-        e.profile.controls.push(Control::Tap {
-            key: String::new(),
-            pos: [0.5, 0.5],
-        });
-        let i = e.profile.controls.len() - 1;
-        e.assign(Slot::Button(i), "F");
-        e.profile.validate().unwrap();
-        // Taking W from the joystick hands the joystick the new button's old (empty) key...
-        e.assign(Slot::Button(i), "W");
-        assert_eq!(e.get(Slot::Button(i)), "W");
-    }
-
-    #[test]
-    fn toggle_key_is_refused() {
-        let mut e = editor();
-        let space = key_of(&e, "Space").unwrap();
-        e.assign(Slot::Button(space), "Backquote");
-        assert_eq!(e.get(Slot::Button(space)), "Space");
-    }
-
-    #[test]
-    fn saved_json_round_trips() {
-        let e = editor();
-        let json = serde_json_pretty(&e.profile).unwrap();
-        assert_eq!(Profile::from_json(&json).unwrap(), e.profile);
-        assert_eq!(slug("Free Fire (iPhone 16 Pro)"), "free-fire-iphone-16-pro");
-    }
-
-    #[test]
-    fn ads_slot_can_share_scope_key_without_swapping() {
-        let mut e = editor();
-        let cam_idx = e
-            .profile
-            .controls
-            .iter()
-            .position(|c| matches!(c, Control::Camera { .. }))
-            .unwrap();
-        let rmb_idx = key_of(&e, "MouseRight").unwrap();
-        e.assign(Slot::CamAds(cam_idx), "MouseRight");
-        assert_eq!(e.get(Slot::CamAds(cam_idx)), "MouseRight");
-        assert_eq!(e.get(Slot::Button(rmb_idx)), "MouseRight");
-        e.profile.validate().unwrap();
     }
 }

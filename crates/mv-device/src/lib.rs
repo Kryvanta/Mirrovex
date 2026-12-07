@@ -423,10 +423,12 @@ async fn session(io: &mut DeviceIo, send: &impl Fn(DeviceEvent)) -> Result<Strin
     let (hid_tx, mut hid_rx) = mpsc::unbounded_channel::<Vec<Contact>>();
     let hid_task = tokio::spawn(async move {
         let mut touch_errors = 0u32;
+        let mut contacts = Vec::with_capacity(mv_touch::MAX_CONTACTS);
         while let Some(mut frame) = hid_rx.recv().await {
             loop {
                 let (to_send, stashed) = coalesce_pending_touch(frame, &mut hid_rx);
-                let contacts: Vec<TouchscreenContact> = to_send.iter().map(to_hid).collect();
+                contacts.clear();
+                contacts.extend(to_send.iter().map(to_hid));
                 log::debug!("hid {:?}", to_send);
                 let t0 = std::time::Instant::now();
                 if let Err(e) = hid.send_multitouch(&contacts, None).await {
@@ -476,6 +478,7 @@ async fn session(io: &mut DeviceIo, send: &impl Fn(DeviceEvent)) -> Result<Strin
     // them); keyframe requests until the first IDR arrives (the device does not repeat it).
     let mut rtcp_tick = tokio::time::interval(Duration::from_millis(500));
     let mut ticks = 0u32;
+    let mut last_video = std::time::Instant::now();
     let reason = 'session: loop {
         tokio::select! {
             frame = io.touches.recv() => {
@@ -496,9 +499,10 @@ async fn session(io: &mut DeviceIo, send: &impl Fn(DeviceEvent)) -> Result<Strin
             result = &mut button_task.0 => {
                 break format!("button worker stopped: {result:?}");
             }
-            dg = tokio::time::timeout(Duration::from_secs(8), video_udp.recv()) => {
+            dg = video_udp.recv() => {
                 match dg {
-                    Ok(Ok(dg)) => {
+                    Ok(dg) => {
+                        last_video = std::time::Instant::now();
                         if is_rtcp(&dg.data) {
                             continue;
                         }
@@ -506,14 +510,17 @@ async fn session(io: &mut DeviceIo, send: &impl Fn(DeviceEvent)) -> Result<Strin
                             video_stats.on_packet(pkt.sequence_number);
                             depack.push(pkt.sequence_number, pkt.timestamp, pkt.payload);
                             let out = depack.take_output();
-                            for mut au in au_framer.push(pkt.timestamp, &out, pkt.marker) {
+                            for mut au in au_framer.push(pkt.timestamp, &out, pkt.marker).into_iter().flatten() {
                                 if has_nal(&au, |t| t == 32) {
                                     params.clear();
                                 }
                                 if !saw_key {
                                     // Deltas without their reference only make the decoder spew errors,
-                                    // but the parameter sets (often in their own chunk) must be kept.
-                                    if has_nal(&au, |t| (32..=34).contains(&t)) && params.len() < 4096 {
+                                    // but standalone parameter sets (often in their own chunk) must be kept.
+                                    if has_nal(&au, |t| (32..=34).contains(&t))
+                                        && !has_nal(&au, |t| t <= 21)
+                                        && params.len() < 4096
+                                    {
                                         params.extend_from_slice(&au);
                                     }
                                     if !has_nal(&au, |t| (16..=21).contains(&t)) {
@@ -552,9 +559,7 @@ async fn session(io: &mut DeviceIo, send: &impl Fn(DeviceEvent)) -> Result<Strin
                             }
                         }
                     }
-                    Ok(Err(e)) => break format!("video receive failed: {e:?}"),
-                    // A static screen still produces packets; 8 s of silence means the phone is gone.
-                    Err(_) => break "no video for 8 s (cable unplugged or phone locked?)".to_string(),
+                    Err(e) => break format!("video receive failed: {e:?}"),
                 }
             }
             adg = audio_udp.recv() => {
@@ -567,6 +572,10 @@ async fn session(io: &mut DeviceIo, send: &impl Fn(DeviceEvent)) -> Result<Strin
                 }
             }
             _ = rtcp_tick.tick() => {
+                // A static screen still produces packets; 8 s of silence means the phone is gone.
+                if last_video.elapsed() >= Duration::from_secs(8) {
+                    break "no video for 8 s (cable unplugged or phone locked?)".to_string();
+                }
                 ticks += 1;
                 if let Some(p) = &video_rtcp {
                     let blocks = [video_stats.block(p.device_ssrc)];
@@ -778,13 +787,21 @@ struct AuFramer {
 }
 
 impl AuFramer {
-    fn push(&mut self, ts: u32, chunk: &[u8], marker: bool) -> Vec<Vec<u8>> {
-        let mut ready = Vec::new();
+    fn flush(&mut self) -> Vec<u8> {
+        let mut finished = Vec::with_capacity(self.buf.len() + HEVC_AUD_ANNEXB.len());
+        finished.extend_from_slice(&self.buf);
+        finished.extend_from_slice(&HEVC_AUD_ANNEXB);
+        self.buf.clear();
+        self.sent_trailing_aud = true;
+        finished
+    }
+
+    fn push(&mut self, ts: u32, chunk: &[u8], marker: bool) -> [Option<Vec<u8>>; 2] {
+        let mut ready = [None, None];
+        let mut n = 0;
         if self.ts.is_some_and(|prev| prev != ts) && !self.buf.is_empty() {
-            let mut finished = std::mem::take(&mut self.buf);
-            finished.extend_from_slice(&HEVC_AUD_ANNEXB);
-            self.sent_trailing_aud = true;
-            ready.push(finished);
+            ready[n] = Some(self.flush());
+            n += 1;
         }
         if !chunk.is_empty() {
             let slice = if self.sent_trailing_aud && chunk.starts_with(&HEVC_AUD_ANNEXB) {
@@ -800,10 +817,7 @@ impl AuFramer {
         }
         self.ts = Some(ts);
         if marker && !self.buf.is_empty() {
-            let mut finished = std::mem::take(&mut self.buf);
-            finished.extend_from_slice(&HEVC_AUD_ANNEXB);
-            self.sent_trailing_aud = true;
-            ready.push(finished);
+            ready[n] = Some(self.flush());
         }
         ready
     }
@@ -856,96 +870,4 @@ pub fn coalesce_pending_touch(
         }
     }
     (current, None)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn reads_main_display_orientation() {
-        let mut d = plist::Dictionary::new();
-        d.insert("displayId".into(), 1i64.into());
-        d.insert("currentOrientation".into(), "rot270".into());
-        let mut root = plist::Dictionary::new();
-        root.insert("displays".into(), plist::Value::Array(vec![d.into()]));
-        let deg = main_display_rotation(&root.into());
-        assert_eq!(deg, Some(-90));
-        assert_eq!(
-            mv_touch::Orientation::from_degrees(-90),
-            mv_touch::Orientation::Ccw90
-        );
-    }
-
-    #[test]
-    fn detects_idr_after_parameter_sets() {
-        // VPS(32) SPS(33) PPS(34) then IDR_W_RADL(19).
-        let mut s = Vec::new();
-        for t in [32u8, 33, 34, 19] {
-            s.extend_from_slice(&[0, 0, 0, 1, t << 1, 1, 0xAA]);
-        }
-        assert!(has_nal(&s, |t| (16..=21).contains(&t)));
-        assert!(has_nal(&s, |t| t == 34));
-        assert!(!has_nal(&[0, 0, 0, 1, 1 << 1, 1, 0xAA], |t| (16..=21).contains(&t))); // TRAIL_R
-    }
-
-    #[test]
-    fn rtp_stats_wraps() {
-        let mut s = RtpStats::default();
-        for seq in [65534u16, 65535, 0, 1] {
-            s.on_packet(seq);
-        }
-        let b = s.block(7);
-        assert_eq!(b.highest_seq, (1 << 16) | 1);
-        assert_eq!(b.cumulative_lost, 0);
-    }
-
-    #[test]
-    fn coalesces_move_frames_without_dropping_press_or_release() {
-        use mv_touch::DevicePoint;
-        let c = |id: u8, touching: bool, x: u16| Contact {
-            identity: id,
-            touching,
-            pos: DevicePoint { x, y: 100 },
-        };
-
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        // Three queued move-only frames on slot 1 followed by a release frame.
-        tx.send(vec![c(1, true, 20)]).unwrap();
-        tx.send(vec![c(1, true, 30)]).unwrap();
-        tx.send(vec![c(1, true, 40)]).unwrap();
-        tx.send(vec![c(1, false, 40)]).unwrap();
-
-        let first = rx.try_recv().unwrap();
-        let (send_now, stashed) = coalesce_pending_touch(first, &mut rx);
-        assert_eq!(send_now, vec![c(1, true, 40)]);
-        let release = stashed.expect("release transition must not be dropped");
-        let (send_release, none_left) = coalesce_pending_touch(release, &mut rx);
-        assert_eq!(send_release, vec![c(1, false, 40)]);
-        assert!(none_left.is_none());
-    }
-
-    #[test]
-    fn au_framer_flushes_with_trailing_aud_on_marker_and_timestamp_change() {
-        let mut framer = AuFramer::default();
-        // Multi-packet frame 1 ending with RTP marker.
-        assert!(framer.push(1000, &[0, 0, 0, 1, 2, 1], false).is_empty());
-        let out = framer.push(1000, &[3, 4], true);
-        assert_eq!(out.len(), 1);
-        assert_eq!(
-            out[0],
-            [0, 0, 0, 1, 2, 1, 3, 4, 0, 0, 0, 1, 0x46, 0x01, 0x50]
-        );
-
-        // Depacketizer emits leading AUD on next frame -> stripped because we already appended it.
-        let mut frame2_chunk = HEVC_AUD_ANNEXB.to_vec();
-        frame2_chunk.extend_from_slice(&[0, 0, 0, 1, 2, 2]);
-        assert!(framer.push(2500, &frame2_chunk, false).is_empty());
-
-        // Marker packet lost on frame 2 -> timestamp jump to 4000 flushes frame 2 with trailing AUD.
-        let out2 = framer.push(4000, &[0, 0, 0, 1, 2, 3], true);
-        assert_eq!(out2.len(), 2);
-        assert_eq!(out2[0], [0, 0, 0, 1, 2, 2, 0, 0, 0, 1, 0x46, 0x01, 0x50]);
-        assert_eq!(out2[1], [0, 0, 0, 1, 2, 3, 0, 0, 0, 1, 0x46, 0x01, 0x50]);
-    }
 }

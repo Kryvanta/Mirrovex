@@ -21,7 +21,7 @@ idevice = { git = "https://github.com/jkcoxson/idevice", rev = "49e95846aede47a8
   "xpc",
   "tunnel_tcp_stack",
 ] }
-tokio = { version = "1.43", features = ["rt", "rt-multi-thread", "net", "time", "sync", "io-util", "macros"] }
+tokio = { version = "1.43", features = ["rt", "rt-multi-thread", "net", "time", "sync", "macros"] }
 uuid = { version = "1", features = ["v4"] }
 log = "0.4"
 anyhow = "1"
