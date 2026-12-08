@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Cross-compile Mirrovex for Windows x86_64 from macOS and zip it for testing.
+# Cross-compile Mirrovex for Windows x86_64 from macOS and zip it for distribution.
 # Needs: rustup target add x86_64-pc-windows-gnu; brew install mingw-w64
 set -euo pipefail
 cd "$(dirname "$0")/.."

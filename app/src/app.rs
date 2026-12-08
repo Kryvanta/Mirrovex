@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc as tmpsc;
 
 use crate::{
-    android, decoder, editor, logbuf,
+    android, crash, decoder, editor, logbuf,
     recorder::{self, Recorder, SharedRecorder},
     update::{self, UpdateState},
 };
@@ -158,6 +158,10 @@ fn default_hw_decode() -> bool {
     cfg!(target_os = "macos")
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -188,6 +192,12 @@ pub struct Settings {
     pub overlay_opacity: f32,
     #[serde(default)]
     pub hide_bar_in_game_mode: bool,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+    #[serde(default)]
+    pub last_update_check_unix: u64,
+    #[serde(default)]
+    pub dismissed_update_version: Option<String>,
     /// `None` = bundled Free Fire profile.
     pub profile_path: Option<String>,
 }
@@ -217,6 +227,9 @@ impl Default for Settings {
             overlay: true,
             overlay_opacity: default_overlay_opacity(),
             hide_bar_in_game_mode: false,
+            auto_check_updates: true,
+            last_update_check_unix: 0,
+            dismissed_update_version: None,
             profile_path: None,
         }
     }
@@ -245,7 +258,8 @@ impl Settings {
 enum BgEvent {
     AndroidDevices(Vec<android::AndroidDevice>),
     WifiAdb(Result<String, String>),
-    OlyvexisLink(Result<String, String>),
+    KryvantaLink(Result<(android::KryvantaService, String), String>),
+    KryvantaProbe(Result<Vec<android::KryvantaService>, String>),
     CaptureNotice(bool, String),
 }
 
@@ -304,10 +318,14 @@ pub struct MirrovexApp {
     show_log: bool,
     saved_profiles: Vec<(String, String)>,
     android_devices: Vec<android::AndroidDevice>,
+    active_kryvanta_services: Vec<android::KryvantaService>,
+    probing_kryvanta: bool,
     link_status: Option<(bool, String)>,
     diag_copied: bool,
     update_state: UpdateState,
     update_rx: Option<mpsc::Receiver<UpdateState>>,
+    update_check_was_auto: bool,
+    pending_crash_report: Option<String>,
     bg_tx: mpsc::Sender<BgEvent>,
     bg_rx: mpsc::Receiver<BgEvent>,
     /// Keymap editor open (picture clicks edit the layout instead of touching the phone).
@@ -433,10 +451,14 @@ impl MirrovexApp {
             show_log: false,
             saved_profiles,
             android_devices: Vec::new(),
+            active_kryvanta_services: Vec::new(),
+            probing_kryvanta: false,
             link_status: None,
             diag_copied: false,
             update_state: UpdateState::Idle,
             update_rx: None,
+            update_check_was_auto: false,
+            pending_crash_report: crash::take_last_report(),
             bg_tx,
             bg_rx,
             editor: None,
@@ -444,6 +466,13 @@ impl MirrovexApp {
         app.engine
             .set_orientation(app.orientation, &mut app.touches);
         app.apply_camera_tuning();
+        if app.settings.auto_check_updates
+            && update::unix_now_secs().saturating_sub(app.settings.last_update_check_unix) >= 3600
+        {
+            app.update_state = UpdateState::Checking;
+            app.update_check_was_auto = true;
+            app.update_rx = Some(update::check_latest(cc.egui_ctx.clone()));
+        }
         app.refresh_android_devices(&cc.egui_ctx);
         app.start_backend(&cc.egui_ctx);
         app
@@ -591,8 +620,7 @@ impl MirrovexApp {
         self.status_source = source;
     }
 
-    // ---------------------------------------------------------------- device + touches
-
+    // device + touches
     fn handle_device_events(&mut self) {
         let Some(rx) = &self.events else { return };
         let evs: Vec<_> = rx.try_iter().collect();
@@ -776,8 +804,7 @@ impl MirrovexApp {
             });
     }
 
-    // ---------------------------------------------------------------- game mode
-
+    // game mode
     fn set_game_mode(&mut self, ctx: &egui::Context, on: bool) {
         if on == self.game_mode {
             return;
@@ -819,8 +846,7 @@ impl MirrovexApp {
         self.flush_touches();
     }
 
-    // ---------------------------------------------------------------- picture
-
+    // picture
     /// Size of the picture as the player sees it (rotated), in native pixels.
     fn view_size(&self) -> (f32, f32) {
         let [w, h] = self.native_size;
@@ -957,8 +983,7 @@ impl MirrovexApp {
         }
     }
 
-    // ---------------------------------------------------------------- UI
-
+    // UI
     fn toolbar(&mut self, ctx: &egui::Context) {
         let lang = self.settings.language;
         egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
@@ -982,10 +1007,16 @@ impl MirrovexApp {
                         .as_ref()
                         .map(|a| a.load(Ordering::Relaxed))
                         .unwrap_or(0);
-                    let stats = if ms > 0 {
-                        format!("{} fps - {} ms", self.fps, ms)
+                    let [w, h] = self.native_size;
+                    let res = if w > 0 && h > 0 {
+                        format!("{w}x{h} - ")
                     } else {
-                        format!("{} fps", self.fps)
+                        String::new()
+                    };
+                    let stats = if ms > 0 {
+                        format!("{res}{} fps - {ms} ms", self.fps)
+                    } else {
+                        format!("{res}{} fps", self.fps)
                     };
                     ui.label(RichText::new(stats).weak());
                 }
@@ -1036,6 +1067,29 @@ impl MirrovexApp {
                 ui.toggle_value(&mut self.show_settings, tr(lang, "Settings", "Cài đặt"));
                 if !settings_before && self.show_settings {
                     self.refresh_saved_profiles();
+                }
+                if let UpdateState::Available { version, url } = &self.update_state
+                    && self.settings.dismissed_update_version.as_deref() != Some(version.as_str())
+                {
+                    let version = version.clone();
+                    let url = url.clone();
+                    let label = format!("{} v{version}", tr(lang, "Update", "Cập nhật"));
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new(label).color(Color32::WHITE).strong())
+                                .fill(crate::ACCENT),
+                        )
+                        .clicked()
+                    {
+                        ctx.open_url(egui::OpenUrl::new_tab(&url));
+                    }
+                    if ui
+                        .small_button("x")
+                        .on_hover_text(tr(lang, "Dismiss", "Ẩn thông báo"))
+                        .clicked()
+                    {
+                        self.settings.dismissed_update_version = Some(version);
+                    }
                 }
                 let editing = self.editor.is_some();
                 if ui
@@ -1438,7 +1492,7 @@ impl MirrovexApp {
             );
             ui.checkbox(
                 &mut self.settings.hide_bar_in_game_mode,
-                tr(lang, "Hide top bar in game mode", "Ẩn thanh công cụ khi vào chế độ game"),
+                tr(lang, "Hide top bar in game mode", "Ẩn toolbar khi vào Game mode"),
             );
 
             ui.add_space(8.0);
@@ -1458,16 +1512,17 @@ impl MirrovexApp {
                 }
             });
             ui.add_space(8.0);
-            ui.heading(tr(lang, "Kryvanta Link", "Liên kết Kryvanta"));
+            ui.heading(tr(lang, "Kryvanta Link", "Kryvanta Link"));
             ui.horizontal(|ui| {
+                let scanning = self.probing_kryvanta;
                 if ui
-                    .button(tr(
-                        lang,
-                        "Open Olyvexis over USB",
-                        "Mở Olyvexis qua USB",
-                    ))
+                    .add_enabled(
+                        !scanning,
+                        egui::Button::new(tr(lang, "Scan active apps", "Quét app đang chạy")),
+                    )
                     .clicked()
                 {
+                    self.probing_kryvanta = true;
                     let serial = self
                         .settings
                         .android_serial
@@ -1475,11 +1530,34 @@ impl MirrovexApp {
                         .filter(|s| !s.is_empty());
                     let tx = self.bg_tx.clone();
                     let repaint = ctx.clone();
-                    let _ = thread::Builder::new().name("olyvexis-link".into()).spawn(move || {
-                        let res = android::forward_olyvexis(serial.as_deref(), android::OLYVEXIS_DEFAULT_PORT);
-                        let _ = tx.send(BgEvent::OlyvexisLink(res));
+                    let _ = thread::Builder::new().name("kryvanta-probe".into()).spawn(move || {
+                        let res = android::probe_kryvanta_services(serial.as_deref());
+                        let _ = tx.send(BgEvent::KryvantaProbe(res));
                         repaint.request_repaint();
                     });
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                for service in android::KryvantaService::ALL {
+                    let is_active = self.active_kryvanta_services.contains(&service);
+                    let mut label = RichText::new(format!("{} :{}", service.label(), service.port()));
+                    if is_active {
+                        label = label.color(crate::GOOD);
+                    }
+                    if ui.button(label).clicked() {
+                        let serial = self
+                            .settings
+                            .android_serial
+                            .clone()
+                            .filter(|s| !s.is_empty());
+                        let tx = self.bg_tx.clone();
+                        let repaint = ctx.clone();
+                        let _ = thread::Builder::new().name("kryvanta-link".into()).spawn(move || {
+                            let res = android::forward_kryvanta_service(serial.as_deref(), service);
+                            let _ = tx.send(BgEvent::KryvantaLink(res));
+                            repaint.request_repaint();
+                        });
+                    }
                 }
             });
             if let Some((ok, msg)) = &self.link_status {
@@ -1503,9 +1581,18 @@ impl MirrovexApp {
                     .clicked()
                 {
                     self.update_state = UpdateState::Checking;
+                    self.update_check_was_auto = false;
                     self.update_rx = Some(update::check_latest(ctx.clone()));
                 }
             });
+            ui.checkbox(
+                &mut self.settings.auto_check_updates,
+                tr(
+                    lang,
+                    "Check automatically on launch (hourly)",
+                    "Tự động kiểm tra khi mở app (mỗi giờ)",
+                ),
+            );
             match &self.update_state {
                 UpdateState::Idle => {}
                 UpdateState::Checking => {
@@ -1538,22 +1625,39 @@ impl MirrovexApp {
             }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                ui.checkbox(&mut self.show_log, tr(lang, "Show diagnostic log", "Hiện nhật ký chẩn đoán"));
+                ui.checkbox(&mut self.show_log, tr(lang, "Show diagnostic log", "Hiện log diagnostics"));
                 if ui
-                    .button(tr(lang, "Copy diagnostics", "Sao chép chẩn đoán"))
+                    .button(tr(lang, "Copy diagnostics", "Sao chép diagnostics"))
                     .clicked()
                 {
                     let report = self.build_diagnostics_report();
                     ctx.copy_text(report);
                     self.diag_copied = true;
                 }
+                if ui
+                    .button(tr(lang, "Report a bug on GitHub", "Báo bug trên GitHub"))
+                    .clicked()
+                {
+                    ctx.open_url(egui::OpenUrl::new_tab(crash::bug_report_url()));
+                }
             });
             if self.diag_copied {
                 ui.colored_label(
                     crate::GOOD,
-                    tr(lang, "Diagnostics copied.", "Đã sao chép chẩn đoán."),
+                    tr(lang, "Diagnostics copied.", "Đã sao chép diagnostics."),
                 );
             }
+            ui.add_space(6.0);
+            ui.separator();
+            ui.vertical_centered(|ui| {
+                ui.small(
+                    RichText::new(format!(
+                        "Mirrovex {} - Kryvanta",
+                        env!("CARGO_PKG_VERSION")
+                    ))
+                    .color(crate::DIM),
+                );
+            });
         });
         self.show_settings = open;
     }
@@ -1750,6 +1854,7 @@ impl MirrovexApp {
                         self.video_rect = None;
                         self.waiting_screen(ui, avail);
                     }
+                    self.paint_drop_overlay(ctx, ui, avail);
                     return;
                 };
                 let s = (avail.width() / vw).min(avail.height() / vh);
@@ -1811,7 +1916,127 @@ impl MirrovexApp {
                     ui.painter()
                         .galley(r.center() - galley.size() / 2.0, galley, Color32::WHITE);
                 }
+                self.paint_drop_overlay(ctx, ui, avail);
             });
+    }
+
+    fn paint_drop_overlay(&self, ctx: &egui::Context, ui: &mut egui::Ui, avail: Rect) {
+        if self.device_running != DeviceKind::Android
+            || ctx.input(|i| i.raw.hovered_files.is_empty())
+        {
+            return;
+        }
+        let box_rect = avail.shrink(24.0);
+        ui.painter().rect_filled(
+            box_rect,
+            CornerRadius::same(crate::R_CARD),
+            Color32::from_black_alpha(190),
+        );
+        ui.painter().rect_stroke(
+            box_rect,
+            CornerRadius::same(crate::R_CARD),
+            Stroke::new(2.0_f32, crate::ACCENT),
+            egui::StrokeKind::Inside,
+        );
+        ui.painter().text(
+            box_rect.center(),
+            Align2::CENTER_CENTER,
+            tr(
+                self.settings.language,
+                "Drop .apk to install or files to push to /sdcard/Download",
+                "Thả tệp .apk để cài hoặc tệp bất kỳ để chép vào /sdcard/Download",
+            ),
+            FontId::proportional(17.0),
+            Color32::WHITE,
+        );
+    }
+
+    fn handle_android_drop_and_paste(&mut self, ctx: &egui::Context) {
+        if self.device_running != DeviceKind::Android {
+            return;
+        }
+        let lang = self.settings.language;
+        let serial = self
+            .android_serial_running
+            .clone()
+            .or_else(|| self.settings.android_serial.clone());
+
+        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        for item in dropped {
+            let Some(path) = item.path else {
+                continue;
+            };
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("file")
+                .to_owned();
+            let action = android::classify_dropped_path(&path);
+            let pending_msg = match action {
+                android::DroppedAction::ApkInstall => {
+                    format!("{} {name}...", tr(lang, "Installing", "Đang cài"))
+                }
+                android::DroppedAction::FilePush => {
+                    format!("{} {name}...", tr(lang, "Pushing", "Đang gửi"))
+                }
+            };
+            self.capture_notice = Some((true, pending_msg, Instant::now()));
+
+            let tx = self.bg_tx.clone();
+            let repaint = ctx.clone();
+            let serial_arg = serial.clone();
+            let _ = thread::Builder::new()
+                .name("adb-drop".into())
+                .spawn(move || {
+                    let notice = match android::transfer_dropped_file(serial_arg.as_deref(), &path)
+                    {
+                        Ok((android::DroppedAction::ApkInstall, file_name)) => (
+                            true,
+                            format!("{}: {file_name}", tr(lang, "Installed APK", "Đã cài APK")),
+                        ),
+                        Ok((android::DroppedAction::FilePush, file_name)) => (
+                            true,
+                            format!(
+                                "{}: /sdcard/Download/{file_name}",
+                                tr(lang, "Pushed file", "Đã chép tệp")
+                            ),
+                        ),
+                        Err(e) => (false, e),
+                    };
+                    let _ = tx.send(BgEvent::CaptureNotice(notice.0, notice.1));
+                    repaint.request_repaint();
+                });
+        }
+
+        if self.ready && !self.game_mode && self.editor.is_none() && !ctx.wants_keyboard_input() {
+            let pasted = ctx.input(|i| {
+                i.events.iter().find_map(|e| match e {
+                    Event::Paste(s) if !s.is_empty() => Some(s.clone()),
+                    _ => None,
+                })
+            });
+            if let Some(text) = pasted {
+                let tx = self.bg_tx.clone();
+                let repaint = ctx.clone();
+                let serial_arg = serial;
+                let _ = thread::Builder::new()
+                    .name("adb-paste".into())
+                    .spawn(move || {
+                        let notice = match android::send_text(serial_arg.as_deref(), &text) {
+                            Ok(chars) => (
+                                true,
+                                format!(
+                                    "{} ({chars})",
+                                    tr(lang, "Pasted text to Android", "Đã dán chữ sang Android")
+                                ),
+                            ),
+                            Err(e) => (false, e),
+                        };
+                        let _ = tx.send(BgEvent::CaptureNotice(notice.0, notice.1));
+                        repaint.request_repaint();
+                    });
+            }
+        }
     }
 
     fn waiting_screen(&mut self, ui: &mut egui::Ui, avail: Rect) {
@@ -1876,7 +2101,7 @@ impl MirrovexApp {
                     if ui.button(tr(lang, "Open Settings", "Mở Cài đặt")).clicked() {
                         self.show_settings = true;
                     }
-                    if ui.button(tr(lang, "Show Log", "Xem Nhật ký")).clicked() {
+                    if ui.button(tr(lang, "Show Log", "Xem log")).clicked() {
                         self.show_log = !self.show_log;
                     }
                 });
@@ -2204,16 +2429,45 @@ impl eframe::App for MirrovexApp {
                     log::warn!("enable wifi adb failed: {err}");
                     self.link_status = Some((false, err));
                 }
-                BgEvent::OlyvexisLink(Ok(url)) => {
-                    log::info!("kryvanta-link: forwarded Olyvexis at {url}");
+                BgEvent::KryvantaLink(Ok((service, url))) => {
+                    log::info!("kryvanta-link: forwarded {} at {url}", service.label());
                     ctx.open_url(egui::OpenUrl::new_tab(url.clone()));
                     self.link_status = Some((
                         true,
-                        format!("{} {url}", tr(lang, "Forwarded", "Đã chuyển tiếp")),
+                        format!(
+                            "{} {} ({url})",
+                            tr(lang, "Forwarded", "Đã forward"),
+                            service.label()
+                        ),
                     ));
                 }
-                BgEvent::OlyvexisLink(Err(e)) => {
+                BgEvent::KryvantaLink(Err(e)) => {
                     log::warn!("kryvanta-link: {e}");
+                    self.link_status = Some((false, e));
+                }
+                BgEvent::KryvantaProbe(Ok(services)) => {
+                    self.probing_kryvanta = false;
+                    let summary = if services.is_empty() {
+                        tr(
+                            lang,
+                            "No Kryvanta ports listening on phone yet.",
+                            "Chưa có cổng Kryvanta nào đang mở trên điện thoại.",
+                        )
+                        .to_string()
+                    } else {
+                        let names: Vec<String> = services
+                            .iter()
+                            .map(|s| format!("{} :{}", s.label(), s.port()))
+                            .collect();
+                        format!("{} {}", tr(lang, "Active:", "Đang chạy:"), names.join(", "))
+                    };
+                    let has_any = !services.is_empty();
+                    self.active_kryvanta_services = services;
+                    self.link_status = Some((has_any, summary));
+                }
+                BgEvent::KryvantaProbe(Err(e)) => {
+                    self.probing_kryvanta = false;
+                    log::warn!("kryvanta-probe: {e}");
                     self.link_status = Some((false, e));
                 }
                 BgEvent::CaptureNotice(ok, msg) => {
@@ -2228,11 +2482,29 @@ impl eframe::App for MirrovexApp {
         if let Some(rx) = &self.update_rx {
             match rx.try_recv() {
                 Ok(state) => {
-                    self.update_state = state;
+                    let was_auto = self.update_check_was_auto;
+                    self.update_check_was_auto = false;
+                    match &state {
+                        UpdateState::UpToDate | UpdateState::Available { .. } => {
+                            self.settings.last_update_check_unix = update::unix_now_secs();
+                            self.update_state = state;
+                        }
+                        UpdateState::Error(_) if was_auto => {
+                            self.update_state = UpdateState::Idle;
+                        }
+                        _ => {
+                            self.update_state = state;
+                        }
+                    }
                     self.update_rx = None;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    self.update_state = UpdateState::Error("update check aborted".into());
+                    self.update_state = if self.update_check_was_auto {
+                        UpdateState::Idle
+                    } else {
+                        UpdateState::Error("update check aborted".into())
+                    };
+                    self.update_check_was_auto = false;
                     self.update_rx = None;
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
@@ -2248,6 +2520,7 @@ impl eframe::App for MirrovexApp {
             self.set_game_mode(ctx, false);
         }
         self.mouse_touch(ctx);
+        self.handle_android_drop_and_paste(ctx);
         self.shortcuts(ctx);
         if self.game_mode {
             self.engine.tick(Instant::now(), &mut self.touches);
@@ -2260,6 +2533,7 @@ impl eframe::App for MirrovexApp {
         self.log_panel(ctx);
         self.settings_window(ctx);
         self.editor_panel(ctx);
+        self.crash_dialog(ctx);
         self.picture(ctx);
         let tick_ms = if self.game_mode && self.engine.needs_fast_tick() {
             4
@@ -2273,6 +2547,58 @@ impl eframe::App for MirrovexApp {
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, SETTINGS_KEY, &self.settings);
+    }
+}
+
+impl MirrovexApp {
+    fn crash_dialog(&mut self, ctx: &egui::Context) {
+        let Some(report) = self.pending_crash_report.clone() else {
+            return;
+        };
+        let lang = self.settings.language;
+        let mut action: Option<bool> = None;
+        egui::Window::new("Mirrovex")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .default_width(420.0)
+            .show(ctx, |ui| {
+                ui.label(tr(
+                    lang,
+                    "Mirrovex closed unexpectedly last time. Send the report on GitHub so it can be fixed? You can review it before submitting.",
+                    "Mirrovex đã đóng đột ngột ở lần chạy trước. Gửi báo cáo lỗi lên GitHub để khắc phục? Bạn có thể xem lại trước khi gửi.",
+                ));
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(tr(lang, "Send report", "Gửi báo cáo"))
+                                    .color(Color32::WHITE)
+                                    .strong(),
+                            )
+                            .fill(crate::ACCENT),
+                        )
+                        .clicked()
+                    {
+                        ctx.open_url(egui::OpenUrl::new_tab(crash::issue_url(&report)));
+                        action = Some(true);
+                    }
+                    if ui
+                        .button(tr(lang, "Copy error", "Sao chép lỗi"))
+                        .clicked()
+                    {
+                        ctx.copy_text(report.clone());
+                        action = Some(true);
+                    }
+                    if ui.button(tr(lang, "Dismiss", "Đóng")).clicked() {
+                        action = Some(true);
+                    }
+                });
+            });
+        if action == Some(true) {
+            self.pending_crash_report = None;
+        }
     }
 }
 

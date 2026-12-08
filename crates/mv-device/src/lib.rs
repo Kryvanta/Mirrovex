@@ -1,17 +1,6 @@
-//! Mirrovex device layer.
-//!
-//! One USB-connected iPhone on iOS 27+ (Developer Mode on, Developer Disk Image mounted):
-//!
-//! ```text
-//! usbmuxd -> CoreDeviceProxy -> userspace TCP tunnel (no root) -> RSD
-//!                                   |-- displayservice: audio+video media stream -> RTP/HEVC -> Annex-B
-//!                                   `-- universalhidservice: mainTouchscreen multi-touch reports
-//! ```
-//!
-//! The media stream must stay open for touches to be accepted (backboardd's HID auth gate), so
-//! video and touch share one session. [`run`] owns everything and talks to the app over channels.
-//!
-//! Stream setup follows `idevice/tools/src/coredevice_stream.rs` (MIT, Jackson Coxson).
+//! Mirrovex device layer for USB-connected iPhones (iOS 27+, Developer Mode + DDI).
+//! Streams H.264/HEVC video and sends multi-touch HID reports over userspace CoreDeviceProxy/RSD tunnels
+//! in a single session via [`run`].
 
 use std::{future::Future, pin::Pin, time::Duration};
 
@@ -125,10 +114,19 @@ pub fn app_data_dir(subdir: &str) -> std::path::PathBuf {
 
 /// Perform an HTTPS GET request using the already-bundled `idevice` HTTP client.
 pub async fn http_get(url: &str, user_agent: &str) -> Result<(u16, Vec<u8>), String> {
+    http_get_with_accept(url, user_agent, "*/*").await
+}
+
+pub async fn http_get_with_accept(
+    url: &str,
+    user_agent: &str,
+    accept: &str,
+) -> Result<(u16, Vec<u8>), String> {
     let resp = tokio::time::timeout(
         Duration::from_secs(10),
         HttpRequest::get(url)
             .header("User-Agent", user_agent)
+            .header("Accept", accept)
             .send(),
     )
     .await

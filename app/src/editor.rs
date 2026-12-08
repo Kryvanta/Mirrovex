@@ -380,7 +380,7 @@ impl Editor {
         new_keep
     }
 
-    // ------------------------------------------------------------------ input
+    // Input
 
     /// Called from the raw-input hook while capturing: takes the next key or mouse button.
     /// `on_picture` tells whether a pointer press happened over the picture.
@@ -527,7 +527,7 @@ impl Editor {
         }
     }
 
-    // ------------------------------------------------------------------ drawing
+    // Drawing
 
     pub fn draw(&self, painter: &egui::Painter, rect: Rect) {
         for (i, c) in self.profile.controls.iter().enumerate() {
@@ -661,7 +661,7 @@ impl Editor {
         painter.galley(at - g.size() / 2.0, g, fg);
     }
 
-    // ------------------------------------------------------------------ side panel
+    // Side panel
 
     fn key_button(&mut self, ui: &mut egui::Ui, slot: Slot, label: &str) {
         let lang = self.language;

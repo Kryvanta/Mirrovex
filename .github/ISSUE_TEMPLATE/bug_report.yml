@@ -29,11 +29,15 @@ body:
       label: Device mode
       options:
         - iPhone (USB)
-        - Android (ADB)
+        - Android (USB ADB)
+        - Android (Wi-Fi ADB)
+        - Kryvanta Link Hub
     validations:
       required: true
   - type: textarea
     id: logs
     attributes:
-      label: Error message or logs (if any)
+      label: Diagnostics or error report (if any)
+      description: |
+        Use **Settings -> Copy diagnostics**, or tap **Copy error** on the crash recovery dialog, and paste here.
       render: text

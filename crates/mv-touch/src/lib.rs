@@ -1,16 +1,5 @@
-//! Mirrovex touch engine.
-//!
-//! Pure logic, no device I/O: keeps the state of up to [`MAX_CONTACTS`] fingers and turns it
-//! into the contact list the iPhone's `mainTouchscreen` HID surface expects. Every report must
-//! carry every finger that is still down; a lifted finger is reported exactly once more with
-//! `touching = false`, then forgotten.
-//!
-//! Coordinates:
-//! * **View space** (`ViewPoint`): what the player sees, 0..1 left to right and top to bottom.
-//! * **Device space** (`DevicePoint`): HID 0..65535, always relative to the panel's native
-//!   portrait orientation.
-//!
-//! [`Orientation`] converts between them.
+//! Mirrovex touch state tracker for up to [`MAX_CONTACTS`] simultaneous HID fingers.
+//! [`Orientation`] maps normalized `ViewPoint` (0..1) coordinates to portrait `DevicePoint` (0..65535).
 
 pub const MAX_CONTACTS: usize = 5;
 const HID_MAX: f32 = 65535.0;

@@ -1,16 +1,13 @@
-//! Android mirror and input backend.
+//! Android mirror and input backend (Android Engine 2.0).
 //!
-//! Primary path (Android Engine 2.0): pushes an embedded 10 KB DEX agent (`mirrovex-agent.jar`)
-//! to `/data/local/tmp`, forwards an abstract socket via `adb forward`, streams low-latency
-//! MediaCodec H.264 with auto-rotation, and injects 5-finger `MotionEvent` reports + nav keys.
-//!
-//! Fallback path: if the agent fails to start on an unusual ROM, falls back to `adb exec-out
-//! screenrecord` and one-finger `adb shell input`.
+//! Pushes an embedded DEX agent (`mirrovex-agent.jar`) to `/data/local/tmp`, forwards an abstract
+//! socket via `adb forward`, streams low-latency MediaCodec H.264 with auto-rotation, and
+//! injects 5-finger `MotionEvent` reports + nav keys.
 
 use std::{
     io::{BufRead, BufReader, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
@@ -183,16 +180,48 @@ fn parse_devices(list: &str) -> Vec<AndroidDevice> {
         .collect()
 }
 
-pub const OLYVEXIS_DEFAULT_PORT: u16 = 8765;
-
-fn olyvexis_url(port: u16) -> String {
-    format!("http://127.0.0.1:{port}")
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum KryvantaService {
+    Olyvexis,
+    Virexon,
+    Lunixis,
+    LunixisCode,
 }
 
-/// Forwards local TCP [port] to an attached Android phone via `adb forward` so Olyvexis Web Client works over USB.
-pub fn forward_olyvexis(serial: Option<&str>, port: u16) -> Result<String, String> {
-    let target = match serial.filter(|s| !s.trim().is_empty()) {
-        Some(s) => s.to_owned(),
+impl KryvantaService {
+    pub const ALL: [KryvantaService; 4] = [
+        KryvantaService::Olyvexis,
+        KryvantaService::Virexon,
+        KryvantaService::Lunixis,
+        KryvantaService::LunixisCode,
+    ];
+
+    pub const fn port(self) -> u16 {
+        match self {
+            KryvantaService::Olyvexis => 8765,
+            KryvantaService::Virexon => 8767,
+            KryvantaService::Lunixis => 8768,
+            KryvantaService::LunixisCode => 8080,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            KryvantaService::Olyvexis => "Olyvexis",
+            KryvantaService::Virexon => "Virexon VM",
+            KryvantaService::Lunixis => "Lunixis Hub",
+            KryvantaService::LunixisCode => "Lunixis VS Code",
+        }
+    }
+
+    pub fn url(self) -> String {
+        format!("http://127.0.0.1:{}", self.port())
+    }
+}
+
+fn resolve_adb_target(serial: Option<&str>) -> Result<String, String> {
+    match serial.filter(|s| !s.trim().is_empty()) {
+        Some(s) => Ok(s.to_owned()),
         None => {
             let devices = list_devices(true)?;
             devices
@@ -200,12 +229,140 @@ pub fn forward_olyvexis(serial: Option<&str>, port: u16) -> Result<String, Strin
                 .find(|d| !d.is_wifi)
                 .or_else(|| devices.first())
                 .map(|d| d.serial.clone())
-                .ok_or_else(|| "no Android device found via adb".to_owned())?
+                .ok_or_else(|| "no Android device found via adb".to_owned())
         }
-    };
+    }
+}
+
+/// Forwards local TCP port for a [KryvantaService] to the attached Android phone via `adb forward`.
+pub fn forward_kryvanta_service(
+    serial: Option<&str>,
+    service: KryvantaService,
+) -> Result<(KryvantaService, String), String> {
+    let target = resolve_adb_target(serial)?;
+    let port = service.port();
     let spec = format!("tcp:{port}");
     output(&["-s", &target, "forward", &spec, &spec])?;
-    Ok(olyvexis_url(port))
+    Ok((service, service.url()))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DroppedAction {
+    ApkInstall,
+    FilePush,
+}
+
+pub(crate) fn classify_dropped_path(path: &Path) -> DroppedAction {
+    if path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("apk"))
+    {
+        DroppedAction::ApkInstall
+    } else {
+        DroppedAction::FilePush
+    }
+}
+
+/// Installs a dropped `.apk` or pushes any other dropped file to `/sdcard/Download/` over ADB.
+pub fn transfer_dropped_file(
+    serial: Option<&str>,
+    path: &Path,
+) -> Result<(DroppedAction, String), String> {
+    if !path.is_file() {
+        return Err("dropped item is not a regular file".to_owned());
+    }
+    let path_str = path
+        .to_str()
+        .ok_or_else(|| "invalid UTF-8 file path".to_owned())?;
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file")
+        .to_owned();
+    let target = resolve_adb_target(serial)?;
+    let action = classify_dropped_path(path);
+    match action {
+        DroppedAction::ApkInstall => {
+            output(&["-s", &target, "install", "-r", path_str])?;
+        }
+        DroppedAction::FilePush => {
+            output(&["-s", &target, "push", path_str, "/sdcard/Download/"])?;
+        }
+    }
+    Ok((action, name))
+}
+
+pub(crate) fn encode_adb_input_text(text: &str) -> Result<String, String> {
+    let normalized = text.replace("\r\n", "\n").replace(['\r', '\n'], " ");
+    let trimmed = normalized.trim_end();
+    if trimmed.is_empty() {
+        return Err("clipboard text is empty".to_owned());
+    }
+    if !trimmed.is_ascii() {
+        return Err("ADB text paste supports ASCII characters only".to_owned());
+    }
+    let with_spaces = trimmed.replace(' ', "%s");
+    let escaped = with_spaces.replace('\'', "'\\''");
+    Ok(format!("'{escaped}'"))
+}
+
+/// Sends a clipboard text snippet to the active Android device via `adb shell input text`.
+pub fn send_text(serial: Option<&str>, text: &str) -> Result<usize, String> {
+    let count = text.chars().count();
+    if count > 512 {
+        return Err("paste text exceeds 512 characters".to_owned());
+    }
+    let encoded = encode_adb_input_text(text)?;
+    let target = resolve_adb_target(serial)?;
+    let cmd = format!("input text {encoded}");
+    output(&["-s", &target, "shell", &cmd])?;
+    Ok(count)
+}
+
+fn parse_listening_ports(proc_net_tcp: &str) -> Vec<u16> {
+    let mut ports = Vec::new();
+    for line in proc_net_tcp.lines() {
+        let mut cols = line.split_whitespace();
+        let Some(_sl) = cols.next() else { continue };
+        let Some(local_addr) = cols.next() else {
+            continue;
+        };
+        let Some(_rem_addr) = cols.next() else {
+            continue;
+        };
+        let Some(state) = cols.next() else { continue };
+        if !state.eq_ignore_ascii_case("0A") {
+            continue;
+        }
+        let Some((_, port_hex)) = local_addr.rsplit_once(':') else {
+            continue;
+        };
+        if let Ok(port) = u16::from_str_radix(port_hex, 16)
+            && port > 0
+            && !ports.contains(&port)
+        {
+            ports.push(port);
+        }
+    }
+    ports
+}
+
+/// Probes `/proc/net/tcp` and `/proc/net/tcp6` on the phone to detect active Kryvanta services.
+pub fn probe_kryvanta_services(serial: Option<&str>) -> Result<Vec<KryvantaService>, String> {
+    let target = resolve_adb_target(serial)?;
+    let raw = output(&[
+        "-s",
+        &target,
+        "shell",
+        "cat /proc/net/tcp /proc/net/tcp6 2>/dev/null",
+    ])?;
+    let listening = parse_listening_ports(&raw);
+    let active = KryvantaService::ALL
+        .into_iter()
+        .filter(|svc| listening.contains(&svc.port()))
+        .collect();
+    Ok(active)
 }
 
 fn is_uid_zero_output(out: &str) -> bool {
@@ -453,10 +610,7 @@ fn session(io: &mut DeviceIo, cfg: &AndroidConfig) -> Result<(), String> {
     match session_agent(io, &serial, cfg) {
         Ok(res) => Ok(res),
         Err(AgentError::Fatal(msg)) => Err(msg),
-        Err(AgentError::Startup(reason)) => {
-            log::warn!("Android Engine 2.0 fallback to legacy screenrecord: {reason}");
-            session_legacy_screenrecord(io, &serial)
-        }
+        Err(AgentError::Startup(reason)) => Err(format!("Android Engine 2.0 failed: {reason}")),
     }
 }
 
@@ -669,178 +823,4 @@ fn session_agent_inner(
             }
         }
     })
-}
-
-// ------------------------------------------------------------------ legacy fallback
-
-fn display_size(serial: &str) -> Result<(u32, u32), String> {
-    let size = output(&["-s", serial, "shell", "wm", "size"])?;
-    size.lines()
-        .rev()
-        .find_map(|line| {
-            let part = line.split_whitespace().last()?;
-            let (w, h) = part.split_once('x')?;
-            Some((w.parse().ok()?, h.parse().ok()?))
-        })
-        .ok_or_else(|| format!("cannot read Android display size: {size}"))
-}
-
-fn parse_active_viewport(input: &str) -> Option<(String, (u32, u32))> {
-    input.lines().find_map(|line| {
-        if !line.contains("Viewport INTERNAL:") || !line.contains("isActive=[1]") {
-            return None;
-        }
-        let id = line.split("uniqueId=local:").nth(1)?.split(',').next()?;
-        let frame = line.split("logicalFrame=[").nth(1)?.split(']').next()?;
-        let coords: Vec<u32> = frame
-            .split(',')
-            .map(|n| n.trim().parse::<u32>())
-            .collect::<Result<_, _>>()
-            .ok()?;
-        if coords.len() != 4 || coords[2] <= coords[0] || coords[3] <= coords[1] {
-            return None;
-        }
-        Some((
-            id.to_owned(),
-            (coords[2] - coords[0], coords[3] - coords[1]),
-        ))
-    })
-}
-
-fn active_viewport(serial: &str) -> Option<(String, (u32, u32))> {
-    parse_active_viewport(&output(&["-s", serial, "shell", "dumpsys", "input"]).ok()?)
-}
-
-fn point(c: &Contact, size: (u32, u32)) -> (u32, u32) {
-    let x = (u32::from(c.pos.x) * size.0.saturating_sub(1)) / 65535;
-    let y = (u32::from(c.pos.y) * size.1.saturating_sub(1)) / 65535;
-    (x, y)
-}
-
-fn gesture(
-    serial: &str,
-    start: &Contact,
-    end: &Contact,
-    size: (u32, u32),
-    duration: Duration,
-) -> Result<(), String> {
-    let (x1, y1) = point(start, size);
-    let (x2, y2) = point(end, size);
-    let args = if (x1, y1) == (x2, y2) {
-        vec![
-            "-s".into(),
-            serial.into(),
-            "shell".into(),
-            "input".into(),
-            "tap".into(),
-            x1.to_string(),
-            y1.to_string(),
-        ]
-    } else {
-        vec![
-            "-s".into(),
-            serial.into(),
-            "shell".into(),
-            "input".into(),
-            "swipe".into(),
-            x1.to_string(),
-            y1.to_string(),
-            x2.to_string(),
-            y2.to_string(),
-            duration.as_millis().clamp(1, 1000).to_string(),
-        ]
-    };
-    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    output(&refs).map(|_| ())
-}
-
-fn session_legacy_screenrecord(io: &mut DeviceIo, serial: &str) -> Result<(), String> {
-    let viewport = active_viewport(serial);
-    let size = if let Some((_, size)) = viewport.as_ref() {
-        *size
-    } else {
-        display_size(serial)?
-    };
-    let mut command = adb();
-    command.args([
-        "-s",
-        serial,
-        "exec-out",
-        "screenrecord",
-        "--time-limit",
-        "0",
-        "--output-format=h264",
-    ]);
-    if let Some((id, _)) = &viewport {
-        command.args(["--display-id", id]);
-    }
-    let mut recording = ChildGuard(
-        command
-            .arg("-")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| format!("cannot start screenrecord: {e}"))?,
-    );
-    let mut stdout = recording.0.stdout.take().ok_or("no screenrecord output")?;
-    let video = io.video.clone();
-    let reader = std::thread::spawn(move || {
-        let mut buf = vec![0u8; 64 * 1024];
-        loop {
-            match stdout.read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    if video.send(VideoPacket::Data(buf[..n].to_vec())).is_err() {
-                        break;
-                    }
-                }
-            }
-        }
-    });
-    let _ = io.events.send(DeviceEvent::Ready {
-        udid: serial.to_owned(),
-        capabilities: DeviceCapabilities {
-            multi_touch: false,
-            manual_rotate: false,
-            android_nav: true,
-        },
-    });
-    let mut down: Option<(Contact, Instant)> = None;
-    loop {
-        if reader.is_finished() {
-            return Err("Android screen stream ended".into());
-        }
-        if let Ok(button) = io.buttons.try_recv() {
-            let key = match button {
-                Button::Home => "KEYCODE_HOME",
-                Button::Back => "KEYCODE_BACK",
-                Button::Recents => "KEYCODE_APP_SWITCH",
-            };
-            output(&["-s", serial, "shell", "input", "keyevent", key])?;
-        }
-        match io.touches.try_recv() {
-            Ok(frame) => {
-                let active = frame.iter().find(|c| c.touching);
-                if let Some(c) = active {
-                    if down.is_none() {
-                        down = Some((*c, Instant::now()));
-                    }
-                } else if let Some((start, at)) = down.take() {
-                    let end = frame
-                        .iter()
-                        .find(|c| c.identity == start.identity)
-                        .copied()
-                        .unwrap_or(start);
-                    let current_size = active_viewport(serial)
-                        .map(|(_, size)| size)
-                        .unwrap_or(size);
-                    gesture(serial, &start, &end, current_size, at.elapsed())?;
-                }
-            }
-            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
-                std::thread::sleep(Duration::from_millis(10))
-            }
-            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => return Ok(()),
-        }
-    }
 }

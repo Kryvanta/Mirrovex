@@ -9,6 +9,7 @@
 
 mod android;
 mod app;
+mod crash;
 mod decoder;
 mod editor;
 mod logbuf;
@@ -49,7 +50,7 @@ fn mono_font() -> Option<Vec<u8>> {
     }
 }
 
-// Pure Dark tokens shared with Trilith, Olyvexis, iDesk and Vexlin.
+// Pure Dark tokens shared with Lunixis, Olyvexis, Trilith, Virexon, and iDesk.
 pub const PAGE: egui::Color32 = egui::Color32::from_rgb(0x00, 0x00, 0x00);
 const CARD: egui::Color32 = egui::Color32::from_rgb(0x10, 0x10, 0x10);
 pub const RAISED: egui::Color32 = egui::Color32::from_rgb(0x21, 0x21, 0x21);
@@ -60,7 +61,7 @@ pub const ACCENT_LIGHT: egui::Color32 = egui::Color32::from_rgb(0x40, 0x9C, 0xFF
 pub const GOOD: egui::Color32 = egui::Color32::from_rgb(0x30, 0xD1, 0x58);
 pub const WARN: egui::Color32 = egui::Color32::from_rgb(0xFF, 0x9F, 0x0A);
 pub const BAD: egui::Color32 = egui::Color32::from_rgb(0xFF, 0x45, 0x3A);
-const DIM: egui::Color32 = egui::Color32::from_rgb(0xAB, 0xAB, 0xAB);
+pub const DIM: egui::Color32 = egui::Color32::from_rgb(0xAB, 0xAB, 0xAB);
 /// Radius scale (points): small controls, sections/windows, cards.
 pub const R_SMALL: u8 = 8;
 const R_SECTION: u8 = 16;
@@ -146,6 +147,7 @@ fn setup_style(ctx: &egui::Context) {
 
 fn main() -> eframe::Result<()> {
     let logs = logbuf::init();
+    crash::install(logs.clone());
     log::info!("Mirrovex {} starting", env!("CARGO_PKG_VERSION"));
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

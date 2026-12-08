@@ -1,19 +1,6 @@
-//! Mirrovex keymap: a game profile (JSON) and the engine that turns keyboard / mouse input into
-//! multi-touch on a [`TouchState`].
-//!
-//! Pure logic, no I/O and no clock of its own (callers pass `now`).
-//!
-//! * Positions in a profile are **view space**: 0..1 across the picture as the player sees it
-//!   (for a landscape game: u left to right, v top to bottom of the landscape picture).
-//! * Key names are winit `KeyCode` names with the `Key`/`Digit` prefix dropped
-//!   (`W`, `1`, `Space`, `ShiftLeft`, `Backquote`, `Tab`, etc.) plus `MouseLeft`, `MouseRight`,
-//!   `MouseMiddle`. See [`key_name_is_known`].
-//!
-//! Finger slots: joystick = 0, camera = 1, buttons borrow 2..4 (and 0/1 are never borrowed, so
-//! moving and looking always have a finger). A slot is reused only after its release has been
-//! sent (`TouchState::is_free`), so a lift and the next press never merge into one move.
-//!
-//! Macros are finite sequences of taps triggered by one key press.
+//! Mirrovex keymap: game profile (JSON) and engine translating keyboard/mouse input into
+//! multi-touch states on [`TouchState`] (pure logic, caller supplies `now`).
+//! Finger slots 0/1 are reserved for joystick/camera and 2..4 for buttons; positions use 0..1 view space.
 
 use std::{
     collections::HashSet,
