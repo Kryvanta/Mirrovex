@@ -2,7 +2,7 @@
 # Build target/Mirrovex.app around the release binary (unsigned, for local use).
 set -euo pipefail
 cd "$(dirname "$0")/.."
-cargo build --release -p mirrovex
+cargo build --release -p mirrovex --locked
 APP=target/Mirrovex.app
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
@@ -45,7 +45,7 @@ for s in 16 32 128 256; do
 done
 iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/Mirrovex.icns"
 CARGO_VERSION=$(sed -nE 's/^version = "([^"]+)".*/\1/p' Cargo.toml | head -n 1)
-VERSION=${VERSION:-${CARGO_VERSION:-0.3.1}}
+VERSION=${VERSION:-${CARGO_VERSION:-0.3.2}}
 BUILD_NUMBER=${BUILD_NUMBER:-1}
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>

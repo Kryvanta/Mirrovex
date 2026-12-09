@@ -1,4 +1,10 @@
 /target/
+dist/
+notes.md
 .DS_Store
 *.h265
 *.hevc
+*.log
+*.bak
+*.old
+*.tmp
