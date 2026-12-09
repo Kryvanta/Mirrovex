@@ -45,7 +45,7 @@ for s in 16 32 128 256; do
 done
 iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/Mirrovex.icns"
 CARGO_VERSION=$(sed -nE 's/^version = "([^"]+)".*/\1/p' Cargo.toml | head -n 1)
-VERSION=${VERSION:-${CARGO_VERSION:-0.3.2}}
+VERSION=${VERSION:-${CARGO_VERSION:-0.3.3}}
 BUILD_NUMBER=${BUILD_NUMBER:-1}
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
