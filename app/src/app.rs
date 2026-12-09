@@ -35,7 +35,7 @@ const BUNDLED_CODM: &str = include_str!("../../profiles/cod_mobile.json");
 const SETTINGS_KEY: &str = "mirrovex.settings";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Quality {
+enum Quality {
     Fast,
     Low,
     Medium,
@@ -43,7 +43,7 @@ pub enum Quality {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub enum DeviceKind {
+enum DeviceKind {
     #[default]
     Iphone,
     Android,
@@ -54,6 +54,14 @@ pub enum Language {
     #[default]
     English,
     Vietnamese,
+}
+
+pub(crate) fn modifier_states(m: &egui::Modifiers) -> [(&'static str, bool); 3] {
+    [
+        ("AltLeft", m.alt),
+        ("ShiftLeft", m.shift),
+        ("ControlLeft", m.ctrl),
+    ]
 }
 
 pub(crate) fn mouse_button_name(button: egui::PointerButton) -> Option<&'static str> {
@@ -80,11 +88,7 @@ enum StatusSource {
     Starting,
     Looking,
     Device(String),
-    Connected {
-        kind: DeviceKind,
-        udid: String,
-        multi_touch: bool,
-    },
+    Connected { kind: DeviceKind, udid: String },
     Retrying(String),
 }
 
@@ -94,16 +98,10 @@ impl StatusSource {
             Self::Starting => tr(language, "Starting...", "Đang khởi động...").into(),
             Self::Looking => tr(language, "Looking for phone...", "Đang tìm điện thoại...").into(),
             Self::Device(s) => translate_status(s, language),
-            Self::Connected {
-                kind,
-                udid,
-                multi_touch,
-            } => match kind {
+            Self::Connected { kind, udid, .. } => match kind {
                 DeviceKind::Iphone => "iPhone (USB)".into(),
                 DeviceKind::Android => {
-                    if !multi_touch {
-                        "Android (ADB)".into()
-                    } else if android::is_wifi_serial(udid) {
+                    if android::is_wifi_serial(udid) {
                         "Android (Wi-Fi)".into()
                     } else {
                         "Android (USB)".into()
@@ -164,7 +162,7 @@ fn default_true() -> bool {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
-pub struct Settings {
+struct Settings {
     /// Bumped when a default changes in a way old saved settings must not keep.
     /// Missing in old saves defaults to 0 (field default, not the struct default).
     #[serde(default)]
@@ -637,7 +635,6 @@ impl MirrovexApp {
                     self.set_status(StatusSource::Connected {
                         kind: self.device_running,
                         udid,
-                        multi_touch: capabilities.multi_touch,
                     });
                 }
                 DeviceEvent::Rotation(deg) => {
@@ -868,7 +865,8 @@ impl MirrovexApp {
         match &mut self.texture {
             Some(t) => t.set(image_data, TextureOptions::LINEAR),
             None => {
-                self.texture = Some(ctx.load_texture("iphone", image_data, TextureOptions::LINEAR))
+                self.texture =
+                    Some(ctx.load_texture("device_screen", image_data, TextureOptions::LINEAR))
             }
         }
         if size != self.native_size {
@@ -1207,7 +1205,7 @@ impl MirrovexApp {
                 let mut game = self.game_mode;
                 let label = RichText::new(tr(lang, "Game mode", "Chế độ game")).strong();
                 let toggle = mv_keymap::short_label(self.engine.toggle_key());
-                let mut game_btn = ui
+                let game_btn = ui
                     .add_enabled(
                         self.ready && self.capabilities.multi_touch,
                         egui::Button::new(label).selected(game),
@@ -1222,13 +1220,6 @@ impl MirrovexApp {
                         tr(lang, "Toggle:", "Bật/tắt:"),
                         tr(lang, "Exit:", "Thoát:")
                     ));
-                if self.ready && !self.capabilities.multi_touch {
-                    game_btn = game_btn.on_disabled_hover_text(tr(
-                        lang,
-                        "Game mode unavailable in legacy ADB fallback mode",
-                        "Chế độ game không khả dụng ở chế độ ADB dự phòng một ngón",
-                    ));
-                }
                 if game_btn.clicked() {
                     game = !game;
                     self.set_game_mode(ctx, game);
@@ -1244,307 +1235,389 @@ impl MirrovexApp {
     fn settings_window(&mut self, ctx: &egui::Context) {
         let lang = self.settings.language;
         let mut open = self.show_settings;
-        egui::Window::new(tr(lang, "Settings", "Cài đặt")).open(&mut open).resizable(false).collapsible(false).default_width(340.0).show(ctx, |ui| {
-            egui::ComboBox::from_label("Language / Ngôn ngữ")
-                .selected_text(match self.settings.language { Language::English => "English", Language::Vietnamese => "Tiếng Việt" })
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.settings.language, Language::English, "English");
-                    ui.selectable_value(&mut self.settings.language, Language::Vietnamese, "Tiếng Việt");
-                });
-            if self.settings.language != lang {
-                self.status = self.status_source.text(self.settings.language);
-                if let Some(editor) = self.editor.as_mut() {
-                    editor.set_language(self.settings.language);
+        egui::Window::new(tr(lang, "Settings", "Cài đặt"))
+            .open(&mut open)
+            .resizable(false)
+            .collapsible(false)
+            .default_width(340.0)
+            .show(ctx, |ui| {
+                egui::ComboBox::from_label("Language / Ngôn ngữ")
+                    .selected_text(match self.settings.language {
+                        Language::English => "English",
+                        Language::Vietnamese => "Tiếng Việt",
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut self.settings.language,
+                            Language::English,
+                            "English",
+                        );
+                        ui.selectable_value(
+                            &mut self.settings.language,
+                            Language::Vietnamese,
+                            "Tiếng Việt",
+                        );
+                    });
+                if self.settings.language != lang {
+                    self.status = self.status_source.text(self.settings.language);
+                    if let Some(editor) = self.editor.as_mut() {
+                        editor.set_language(self.settings.language);
+                    }
                 }
-            }
-            ui.heading(tr(lang, "Device", "Thiết bị"));
-            egui::ComboBox::from_label(tr(lang, "Platform", "Nền tảng")).selected_text(match self.settings.device { DeviceKind::Iphone => "iPhone", DeviceKind::Android => "Android" }).show_ui(ui, |ui| {
-                ui.selectable_value(&mut self.settings.device, DeviceKind::Iphone, "iPhone");
-                ui.selectable_value(&mut self.settings.device, DeviceKind::Android, "Android");
-            });
-            if self.settings.device == DeviceKind::Android {
-                let wifi_before = self.settings.android_wifi;
-                ui.checkbox(
-                    &mut self.settings.android_wifi,
-                    tr(lang, "Allow ADB over Wi-Fi", "Cho phép ADB qua Wi-Fi"),
-                );
-                if self.settings.android_wifi != wifi_before {
-                    self.refresh_android_devices(ctx);
-                }
-                ui.checkbox(
-                    &mut self.settings.android_use_root,
-                    tr(
-                        lang,
-                        "Prefer Root (su) for Agent & Wi-Fi ADB",
-                        "Ưu tiên Root (su) cho Agent & Wi-Fi ADB",
-                    ),
-                );
-                let selected_label = match self.settings.android_serial.as_deref() {
-                    None => tr(lang, "Auto (first available)", "Tự động (máy đầu tiên)").to_string(),
-                    Some(serial) => self
-                        .android_devices
-                        .iter()
-                        .find(|d| d.serial == serial)
-                        .map(|d| {
-                            if let Some(m) = &d.model {
-                                format!("{m} ({})", d.serial)
-                            } else {
-                                d.serial.clone()
-                            }
-                        })
-                        .unwrap_or_else(|| serial.to_string()),
-                };
-                ui.horizontal(|ui| {
-                    egui::ComboBox::from_label(tr(lang, "Android device", "Máy Android"))
-                        .selected_text(selected_label)
-                        .width(180.0)
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(
-                                &mut self.settings.android_serial,
-                                None,
-                                tr(lang, "Auto (first available)", "Tự động (máy đầu tiên)"),
-                            );
-                            for dev in &self.android_devices {
-                                let label = match &dev.model {
-                                    Some(m) => format!(
-                                        "{m} ({}{})",
-                                        dev.serial,
-                                        if dev.is_wifi { ", Wi-Fi" } else { "" }
-                                    ),
-                                    None => dev.serial.clone(),
-                                };
-                                ui.selectable_value(
-                                    &mut self.settings.android_serial,
-                                    Some(dev.serial.clone()),
-                                    label,
-                                );
-                            }
-                        });
-                    if ui
-                        .small_button(tr(lang, "Refresh", "Làm mới"))
-                        .clicked()
-                    {
+                ui.heading(tr(lang, "Device", "Thiết bị"));
+                egui::ComboBox::from_label(tr(lang, "Platform", "Nền tảng"))
+                    .selected_text(match self.settings.device {
+                        DeviceKind::Iphone => "iPhone",
+                        DeviceKind::Android => "Android",
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut self.settings.device,
+                            DeviceKind::Iphone,
+                            "iPhone",
+                        );
+                        ui.selectable_value(
+                            &mut self.settings.device,
+                            DeviceKind::Android,
+                            "Android",
+                        );
+                    });
+                if self.settings.device == DeviceKind::Android {
+                    let wifi_before = self.settings.android_wifi;
+                    ui.checkbox(
+                        &mut self.settings.android_wifi,
+                        tr(lang, "Allow ADB over Wi-Fi", "Cho phép ADB qua Wi-Fi"),
+                    );
+                    if self.settings.android_wifi != wifi_before {
                         self.refresh_android_devices(ctx);
                     }
-                    if ui
-                        .small_button(tr(lang, "Enable Wi-Fi ADB", "Bật ADB Wi-Fi"))
-                        .clicked()
-                    {
-                        let serial = self
-                            .settings
-                            .android_serial
-                            .clone()
-                            .or_else(|| self.android_devices.first().map(|d| d.serial.clone()));
-                        if let Some(target) = serial {
-                            let use_root = self.settings.android_use_root;
-                            let tx = self.bg_tx.clone();
-                            let repaint = ctx.clone();
-                            let _ = thread::Builder::new().name("wifi-adb".into()).spawn(move || {
-                                let res = android::enable_wifi_adb(&target, 5555, use_root);
-                                let _ = tx.send(BgEvent::WifiAdb(res));
-                                repaint.request_repaint();
-                            });
-                        } else {
-                            self.link_status = Some((
-                                false,
-                                tr(
-                                    lang,
-                                    "No Android device selected; connect USB or tap Refresh.",
-                                    "Chưa có máy Android; hãy cắm USB hoặc bấm Làm mới.",
-                                )
-                                .to_string(),
-                            ));
+                    ui.checkbox(
+                        &mut self.settings.android_use_root,
+                        tr(
+                            lang,
+                            "Prefer Root (su) for Agent & Wi-Fi ADB",
+                            "Ưu tiên Root (su) cho Agent & Wi-Fi ADB",
+                        ),
+                    );
+                    let selected_label = match self.settings.android_serial.as_deref() {
+                        None => {
+                            tr(lang, "Auto (first available)", "Tự động (máy đầu tiên)").to_string()
                         }
-                    }
-                });
-                ui.label(
+                        Some(serial) => self
+                            .android_devices
+                            .iter()
+                            .find(|d| d.serial == serial)
+                            .map(|d| {
+                                if let Some(m) = &d.model {
+                                    format!("{m} ({})", d.serial)
+                                } else {
+                                    d.serial.clone()
+                                }
+                            })
+                            .unwrap_or_else(|| serial.to_string()),
+                    };
+                    ui.horizontal(|ui| {
+                        egui::ComboBox::from_label(tr(lang, "Android device", "Máy Android"))
+                            .selected_text(selected_label)
+                            .width(180.0)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut self.settings.android_serial,
+                                    None,
+                                    tr(lang, "Auto (first available)", "Tự động (máy đầu tiên)"),
+                                );
+                                for dev in &self.android_devices {
+                                    let label = match &dev.model {
+                                        Some(m) => format!(
+                                            "{m} ({}{})",
+                                            dev.serial,
+                                            if dev.is_wifi { ", Wi-Fi" } else { "" }
+                                        ),
+                                        None => dev.serial.clone(),
+                                    };
+                                    ui.selectable_value(
+                                        &mut self.settings.android_serial,
+                                        Some(dev.serial.clone()),
+                                        label,
+                                    );
+                                }
+                            });
+                        if ui.small_button(tr(lang, "Refresh", "Làm mới")).clicked() {
+                            self.refresh_android_devices(ctx);
+                        }
+                        if ui
+                            .small_button(tr(lang, "Enable Wi-Fi ADB", "Bật ADB Wi-Fi"))
+                            .clicked()
+                        {
+                            let serial =
+                                self.settings.android_serial.clone().or_else(|| {
+                                    self.android_devices.first().map(|d| d.serial.clone())
+                                });
+                            if let Some(target) = serial {
+                                let use_root = self.settings.android_use_root;
+                                let tx = self.bg_tx.clone();
+                                let repaint = ctx.clone();
+                                let _ = thread::Builder::new().name("wifi-adb".into()).spawn(
+                                    move || {
+                                        let res = android::enable_wifi_adb(&target, 5555, use_root);
+                                        let _ = tx.send(BgEvent::WifiAdb(res));
+                                        repaint.request_repaint();
+                                    },
+                                );
+                            } else {
+                                self.link_status = Some((
+                                    false,
+                                    tr(
+                                        lang,
+                                        "No Android device selected; connect USB or tap Refresh.",
+                                        "Chưa có máy Android; hãy cắm USB hoặc bấm Làm mới.",
+                                    )
+                                    .to_string(),
+                                ));
+                            }
+                        }
+                    });
+                    ui.label(
                     RichText::new(tr(
                         lang,
-                        "Engine 2.0 streams 60 fps H.264 with 5-finger multi-touch and Game mode (falls back to one-finger ADB if unsupported).",
-                        "Engine 2.0 truyền H.264 60 fps, đa điểm 5 ngón và Chế độ game (tự lùi về ADB một ngón nếu máy không hỗ trợ).",
+                        "Engine 2.0 streams 60 fps H.264 with 5-finger multi-touch and Game mode.",
+                        "Engine 2.0 truyền H.264 60 fps, đa điểm 5 ngón và Chế độ game.",
                     ))
                     .small()
                     .weak(),
                 );
-            }
-            if self.settings.device != self.device_running
-                || self.settings.android_wifi != self.android_wifi_running
-                || self.settings.android_serial != self.android_serial_running
-                || self.settings.android_use_root != self.android_use_root_running
-            {
-                self.restart_backend(ctx);
-            }
-            ui.add_space(8.0);
-            ui.heading(tr(lang, "Key profile", "Profile phím"));
-            ui.label(RichText::new(&self.engine.profile().name).strong());
-            ui.label(match self.settings.profile_path.as_deref() {
-                Some(p) if !p.starts_with("builtin:") => format!("File: {p}"),
-                _ => tr(lang, "Bundled profile", "Profile có sẵn trong app").into(),
-            });
-            ui.horizontal_wrapped(|ui| {
-                if ui.button(tr(lang, "Open JSON...", "Mở JSON...")).clicked()
-                    && let Some(path) = rfd::FileDialog::new().add_filter("Profile Mirrovex", &["json"]).pick_file()
+                }
+                if self.settings.device != self.device_running
+                    || self.settings.android_wifi != self.android_wifi_running
+                    || self.settings.android_serial != self.android_serial_running
+                    || self.settings.android_use_root != self.android_use_root_running
                 {
-                    let path = path.display().to_string();
-                    self.apply_profile(Some(path));
+                    self.restart_backend(ctx);
                 }
-                if ui.button(tr(lang, "Export JSON...", "Xuất JSON...")).clicked()
-                    && let Some(path) = rfd::FileDialog::new()
-                        .add_filter("Profile Mirrovex", &["json"])
-                        .set_file_name("profile.json")
-                        .save_file()
-                {
-                    match editor::export_profile(self.engine.profile(), &path, lang) {
-                        Ok(()) => self.profile_error = None,
-                        Err(e) => self.profile_error = Some(e),
+                ui.add_space(8.0);
+                ui.heading(tr(lang, "Key profile", "Profile phím"));
+                ui.label(RichText::new(&self.engine.profile().name).strong());
+                ui.label(match self.settings.profile_path.as_deref() {
+                    Some(p) if !p.starts_with("builtin:") => format!("File: {p}"),
+                    _ => tr(lang, "Bundled profile", "Profile có sẵn trong app").into(),
+                });
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button(tr(lang, "Open JSON...", "Mở JSON...")).clicked()
+                        && let Some(path) = rfd::FileDialog::new()
+                            .add_filter("Profile Mirrovex", &["json"])
+                            .pick_file()
+                    {
+                        let path = path.display().to_string();
+                        self.apply_profile(Some(path));
                     }
-                }
-                if ui.button(tr(lang, "Duplicate", "Nhân bản")).clicked() {
-                    match editor::duplicate_profile(self.engine.profile(), lang) {
-                        Ok(path) => {
-                            self.refresh_saved_profiles();
-                            self.apply_profile(Some(path.display().to_string()));
-                        }
-                        Err(e) => self.profile_error = Some(e),
-                    }
-                }
-                if let Some(p) = self.settings.profile_path.clone()
-                    && !p.starts_with("builtin:")
-                    && ui
-                        .button(RichText::new(tr(lang, "Delete", "Xoá")).color(crate::BAD))
+                    if ui
+                        .button(tr(lang, "Export JSON...", "Xuất JSON..."))
                         .clicked()
-                {
-                    match editor::delete_saved_profile(&PathBuf::from(&p)) {
-                        Ok(()) => {
-                            self.refresh_saved_profiles();
-                            self.apply_profile(None);
+                        && let Some(path) = rfd::FileDialog::new()
+                            .add_filter("Profile Mirrovex", &["json"])
+                            .set_file_name("profile.json")
+                            .save_file()
+                    {
+                        match editor::export_profile(self.engine.profile(), &path, lang) {
+                            Ok(()) => self.profile_error = None,
+                            Err(e) => self.profile_error = Some(e),
                         }
-                        Err(e) => self.profile_error = Some(e),
                     }
-                }
-                if self.settings.profile_path.is_some()
-                    && ui.button(tr(lang, "Default", "Mặc định")).clicked()
-                {
-                    self.apply_profile(None);
-                }
-            });
-            if let Some(e) = &self.profile_error {
-                ui.colored_label(crate::BAD, e);
-            }
-
-            ui.add_space(8.0);
-            ui.heading(tr(lang, "Camera (mouse)", "Camera (chuột)"));
-            let mut changed = ui
-                .add(egui::Slider::new(&mut self.settings.camera_scale, 0.1..=8.0).logarithmic(true).text(tr(lang, "Sensitivity", "Độ nhạy")))
-                .changed();
-            changed |= ui
-                .add(egui::Slider::new(&mut self.settings.camera_y_scale, 0.2..=3.0).logarithmic(true).text(tr(lang, "Vertical scale (Y)", "Tỉ lệ trục dọc (Y)")))
-                .changed();
-            changed |= ui
-                .add(egui::Slider::new(&mut self.settings.ads_scale, 0.2..=2.0).logarithmic(true).text(tr(lang, "ADS sensitivity", "Độ nhạy khi ngắm (ADS)")))
-                .changed();
-            ui.horizontal(|ui| {
-                changed |= ui.checkbox(&mut self.settings.invert_x, tr(lang, "Invert horizontal", "Đảo trục ngang")).changed();
-                changed |= ui.checkbox(&mut self.settings.invert_y, tr(lang, "Invert vertical", "Đảo trục dọc")).changed();
-            });
-            if ui.small_button(tr(lang, "Defaults", "Mặc định")).clicked() {
-                let d = Settings::default();
-                (
-                    self.settings.camera_scale,
-                    self.settings.camera_y_scale,
-                    self.settings.ads_scale,
-                    self.settings.invert_x,
-                    self.settings.invert_y,
-                ) = (
-                    d.camera_scale,
-                    d.camera_y_scale,
-                    d.ads_scale,
-                    d.invert_x,
-                    d.invert_y,
-                );
-                changed = true;
-            }
-            if changed {
-                self.apply_camera_tuning();
-            }
-
-            ui.add_space(8.0);
-            ui.heading(tr(lang, "Picture", "Hình ảnh"));
-            egui::ComboBox::from_label(tr(lang, "Quality", "Độ nét"))
-                .selected_text(self.settings.quality.label(lang))
-                .show_ui(ui, |ui| {
-                    for q in [Quality::Fast, Quality::Low, Quality::Medium, Quality::Native] {
-                        ui.selectable_value(&mut self.settings.quality, q, q.label(lang));
+                    if ui.button(tr(lang, "Duplicate", "Nhân bản")).clicked() {
+                        match editor::duplicate_profile(self.engine.profile(), lang) {
+                            Ok(path) => {
+                                self.refresh_saved_profiles();
+                                self.apply_profile(Some(path.display().to_string()));
+                            }
+                            Err(e) => self.profile_error = Some(e),
+                        }
+                    }
+                    if let Some(p) = self.settings.profile_path.clone()
+                        && !p.starts_with("builtin:")
+                        && ui
+                            .button(RichText::new(tr(lang, "Delete", "Xoá")).color(crate::BAD))
+                            .clicked()
+                    {
+                        match editor::delete_saved_profile(&PathBuf::from(&p)) {
+                            Ok(()) => {
+                                self.refresh_saved_profiles();
+                                self.apply_profile(None);
+                            }
+                            Err(e) => self.profile_error = Some(e),
+                        }
+                    }
+                    if self.settings.profile_path.is_some()
+                        && ui.button(tr(lang, "Default", "Mặc định")).clicked()
+                    {
+                        self.apply_profile(None);
                     }
                 });
-            ui.checkbox(&mut self.settings.hw_decode, tr(lang, "GPU decoding (HW)", "Giải mã bằng GPU (HW)"))
-                .on_hover_text(tr(lang, "Turn off on Windows to reduce GPU readback latency; turn on for slower CPUs", "Tắt trên Windows để giảm trễ đọc ngược GPU; bật nếu CPU yếu"));
-            if self.settings.quality != self.quality_running || self.settings.hw_decode != self.hw_decode_running {
-                self.restart_backend(ctx);
-            }
-            if self.native_size[0] > 0 {
-                ui.label(RichText::new(format!("{} {}×{}", tr(lang, "Decoding", "Đang giải mã"), self.native_size[0], self.native_size[1])).weak());
-            }
-            ui.add(
-                egui::Slider::new(&mut self.settings.overlay_opacity, 0.2_f32..=1.0_f32)
-                    .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
-                    .text(tr(lang, "Overlay opacity", "Độ rõ nút bấm")),
-            );
-            ui.checkbox(
-                &mut self.settings.hide_bar_in_game_mode,
-                tr(lang, "Hide top bar in game mode", "Ẩn toolbar khi vào Game mode"),
-            );
+                if let Some(e) = &self.profile_error {
+                    ui.colored_label(crate::BAD, e);
+                }
 
-            ui.add_space(8.0);
-            ui.heading(tr(lang, "Shortcuts", "Phím tắt"));
-            egui::Grid::new("keys").num_columns(2).spacing([16.0, 2.0]).show(ui, |ui| {
-                let toggle = mv_keymap::short_label(self.engine.toggle_key());
-                for (k, v) in [
-                    (toggle.as_str(), tr(lang, "Toggle game mode", "Bật/tắt chế độ game")),
-                    ("Esc", tr(lang, "Leave game mode", "Thoát chế độ game")),
-                    ("F1", tr(lang, "Show/hide key positions", "Hiện/ẩn vị trí phím")),
-                    ("R / H", tr(lang, "Rotate / Home (outside game mode)", "Xoay hình / Home (ngoài chế độ game)")),
-                    (tr(lang, "Click, drag", "Click, kéo"), tr(lang, "Tap, swipe (outside game mode)", "Chạm, vuốt (ngoài chế độ game)")),
-                ] {
-                    ui.label(RichText::new(k).monospace());
-                    ui.label(v);
-                    ui.end_row();
-                }
-            });
-            ui.add_space(8.0);
-            ui.heading(tr(lang, "Kryvanta Link", "Kryvanta Link"));
-            ui.horizontal(|ui| {
-                let scanning = self.probing_kryvanta;
-                if ui
-                    .add_enabled(
-                        !scanning,
-                        egui::Button::new(tr(lang, "Scan active apps", "Quét app đang chạy")),
+                ui.add_space(8.0);
+                ui.heading(tr(lang, "Camera (mouse)", "Camera (chuột)"));
+                let mut changed = ui
+                    .add(
+                        egui::Slider::new(&mut self.settings.camera_scale, 0.1..=8.0)
+                            .logarithmic(true)
+                            .text(tr(lang, "Sensitivity", "Độ nhạy")),
                     )
-                    .clicked()
-                {
-                    self.probing_kryvanta = true;
-                    let serial = self
-                        .settings
-                        .android_serial
-                        .clone()
-                        .filter(|s| !s.is_empty());
-                    let tx = self.bg_tx.clone();
-                    let repaint = ctx.clone();
-                    let _ = thread::Builder::new().name("kryvanta-probe".into()).spawn(move || {
-                        let res = android::probe_kryvanta_services(serial.as_deref());
-                        let _ = tx.send(BgEvent::KryvantaProbe(res));
-                        repaint.request_repaint();
-                    });
+                    .changed();
+                changed |= ui
+                    .add(
+                        egui::Slider::new(&mut self.settings.camera_y_scale, 0.2..=3.0)
+                            .logarithmic(true)
+                            .text(tr(lang, "Vertical scale (Y)", "Tỉ lệ trục dọc (Y)")),
+                    )
+                    .changed();
+                changed |= ui
+                    .add(
+                        egui::Slider::new(&mut self.settings.ads_scale, 0.2..=2.0)
+                            .logarithmic(true)
+                            .text(tr(lang, "ADS sensitivity", "Độ nhạy khi ngắm (ADS)")),
+                    )
+                    .changed();
+                ui.horizontal(|ui| {
+                    changed |= ui
+                        .checkbox(
+                            &mut self.settings.invert_x,
+                            tr(lang, "Invert horizontal", "Đảo trục ngang"),
+                        )
+                        .changed();
+                    changed |= ui
+                        .checkbox(
+                            &mut self.settings.invert_y,
+                            tr(lang, "Invert vertical", "Đảo trục dọc"),
+                        )
+                        .changed();
+                });
+                if ui.small_button(tr(lang, "Defaults", "Mặc định")).clicked() {
+                    let d = Settings::default();
+                    (
+                        self.settings.camera_scale,
+                        self.settings.camera_y_scale,
+                        self.settings.ads_scale,
+                        self.settings.invert_x,
+                        self.settings.invert_y,
+                    ) = (
+                        d.camera_scale,
+                        d.camera_y_scale,
+                        d.ads_scale,
+                        d.invert_x,
+                        d.invert_y,
+                    );
+                    changed = true;
                 }
-            });
-            ui.horizontal_wrapped(|ui| {
-                for service in android::KryvantaService::ALL {
-                    let is_active = self.active_kryvanta_services.contains(&service);
-                    let mut label = RichText::new(format!("{} :{}", service.label(), service.port()));
-                    if is_active {
-                        label = label.color(crate::GOOD);
-                    }
-                    if ui.button(label).clicked() {
+                if changed {
+                    self.apply_camera_tuning();
+                }
+
+                ui.add_space(8.0);
+                ui.heading(tr(lang, "Picture", "Hình ảnh"));
+                egui::ComboBox::from_label(tr(lang, "Quality", "Độ nét"))
+                    .selected_text(self.settings.quality.label(lang))
+                    .show_ui(ui, |ui| {
+                        for q in [
+                            Quality::Fast,
+                            Quality::Low,
+                            Quality::Medium,
+                            Quality::Native,
+                        ] {
+                            ui.selectable_value(&mut self.settings.quality, q, q.label(lang));
+                        }
+                    });
+                ui.checkbox(
+                    &mut self.settings.hw_decode,
+                    tr(lang, "GPU decoding (HW)", "Giải mã bằng GPU (HW)"),
+                )
+                .on_hover_text(tr(
+                    lang,
+                    "Turn off on Windows to reduce GPU readback latency; turn on for slower CPUs",
+                    "Tắt trên Windows để giảm trễ đọc ngược GPU; bật nếu CPU yếu",
+                ));
+                if self.settings.quality != self.quality_running
+                    || self.settings.hw_decode != self.hw_decode_running
+                {
+                    self.restart_backend(ctx);
+                }
+                if self.native_size[0] > 0 {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} {}×{}",
+                            tr(lang, "Decoding", "Đang giải mã"),
+                            self.native_size[0],
+                            self.native_size[1]
+                        ))
+                        .weak(),
+                    );
+                }
+                ui.add(
+                    egui::Slider::new(&mut self.settings.overlay_opacity, 0.2_f32..=1.0_f32)
+                        .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+                        .text(tr(lang, "Overlay opacity", "Độ rõ nút bấm")),
+                );
+                ui.checkbox(
+                    &mut self.settings.hide_bar_in_game_mode,
+                    tr(
+                        lang,
+                        "Hide top bar in game mode",
+                        "Ẩn toolbar khi vào Game mode",
+                    ),
+                );
+
+                ui.add_space(8.0);
+                ui.heading(tr(lang, "Shortcuts", "Phím tắt"));
+                egui::Grid::new("keys")
+                    .num_columns(2)
+                    .spacing([16.0, 2.0])
+                    .show(ui, |ui| {
+                        let toggle = mv_keymap::short_label(self.engine.toggle_key());
+                        for (k, v) in [
+                            (
+                                toggle.as_str(),
+                                tr(lang, "Toggle game mode", "Bật/tắt chế độ game"),
+                            ),
+                            ("Esc", tr(lang, "Leave game mode", "Thoát chế độ game")),
+                            (
+                                "F1",
+                                tr(lang, "Show/hide key positions", "Hiện/ẩn vị trí phím"),
+                            ),
+                            (
+                                "R / H",
+                                tr(
+                                    lang,
+                                    "Rotate / Home (outside game mode)",
+                                    "Xoay hình / Home (ngoài chế độ game)",
+                                ),
+                            ),
+                            (
+                                tr(lang, "Click, drag", "Click, kéo"),
+                                tr(
+                                    lang,
+                                    "Tap, swipe (outside game mode)",
+                                    "Chạm, vuốt (ngoài chế độ game)",
+                                ),
+                            ),
+                        ] {
+                            ui.label(RichText::new(k).monospace());
+                            ui.label(v);
+                            ui.end_row();
+                        }
+                    });
+                ui.add_space(8.0);
+                ui.heading(tr(lang, "Kryvanta Link", "Kryvanta Link"));
+                ui.horizontal(|ui| {
+                    let scanning = self.probing_kryvanta;
+                    if ui
+                        .add_enabled(
+                            !scanning,
+                            egui::Button::new(tr(lang, "Scan active apps", "Quét app đang chạy")),
+                        )
+                        .clicked()
+                    {
+                        self.probing_kryvanta = true;
                         let serial = self
                             .settings
                             .android_serial
@@ -1552,113 +1625,152 @@ impl MirrovexApp {
                             .filter(|s| !s.is_empty());
                         let tx = self.bg_tx.clone();
                         let repaint = ctx.clone();
-                        let _ = thread::Builder::new().name("kryvanta-link".into()).spawn(move || {
-                            let res = android::forward_kryvanta_service(serial.as_deref(), service);
-                            let _ = tx.send(BgEvent::KryvantaLink(res));
-                            repaint.request_repaint();
-                        });
+                        let _ =
+                            thread::Builder::new()
+                                .name("kryvanta-probe".into())
+                                .spawn(move || {
+                                    let res = android::probe_kryvanta_services(serial.as_deref());
+                                    let _ = tx.send(BgEvent::KryvantaProbe(res));
+                                    repaint.request_repaint();
+                                });
                     }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    for service in android::KryvantaService::ALL {
+                        let is_active = self.active_kryvanta_services.contains(&service);
+                        let mut label =
+                            RichText::new(format!("{} :{}", service.label(), service.port()));
+                        if is_active {
+                            label = label.color(crate::GOOD);
+                        }
+                        if ui.button(label).clicked() {
+                            let serial = self
+                                .settings
+                                .android_serial
+                                .clone()
+                                .filter(|s| !s.is_empty());
+                            let tx = self.bg_tx.clone();
+                            let repaint = ctx.clone();
+                            let _ = thread::Builder::new().name("kryvanta-link".into()).spawn(
+                                move || {
+                                    let res = android::forward_kryvanta_service(
+                                        serial.as_deref(),
+                                        service,
+                                    );
+                                    let _ = tx.send(BgEvent::KryvantaLink(res));
+                                    repaint.request_repaint();
+                                },
+                            );
+                        }
+                    }
+                });
+                if let Some((ok, msg)) = &self.link_status {
+                    ui.colored_label(if *ok { crate::GOOD } else { crate::WARN }, msg);
                 }
-            });
-            if let Some((ok, msg)) = &self.link_status {
-                ui.colored_label(if *ok { crate::GOOD } else { crate::WARN }, msg);
-            }
 
-            ui.add_space(8.0);
-            ui.heading(tr(lang, "Updates", "Cập nhật"));
-            ui.horizontal(|ui| {
-                ui.label(format!(
-                    "{} v{}",
-                    tr(lang, "Current:", "Hiện tại:"),
-                    env!("CARGO_PKG_VERSION")
-                ));
-                let checking = matches!(self.update_state, UpdateState::Checking);
-                if ui
-                    .add_enabled(
-                        !checking,
-                        egui::Button::new(tr(lang, "Check for updates", "Kiểm tra cập nhật")),
-                    )
-                    .clicked()
-                {
-                    self.update_state = UpdateState::Checking;
-                    self.update_check_was_auto = false;
-                    self.update_rx = Some(update::check_latest(ctx.clone()));
-                }
-            });
-            ui.checkbox(
-                &mut self.settings.auto_check_updates,
-                tr(
-                    lang,
-                    "Check automatically on launch (hourly)",
-                    "Tự động kiểm tra khi mở app (mỗi giờ)",
-                ),
-            );
-            match &self.update_state {
-                UpdateState::Idle => {}
-                UpdateState::Checking => {
-                    ui.label(tr(lang, "Checking GitHub Releases...", "Đang kiểm tra GitHub Releases..."));
-                }
-                UpdateState::UpToDate => {
-                    ui.colored_label(
-                        crate::GOOD,
-                        tr(lang, "You are on the latest version.", "Bạn đang dùng bản mới nhất."),
-                    );
-                }
-                UpdateState::Available { version, url } => {
-                    let link_label = format!(
-                        "{} v{version}",
-                        tr(lang, "New version available:", "Có bản mới:")
-                    );
+                ui.add_space(8.0);
+                ui.heading(tr(lang, "Updates", "Cập nhật"));
+                ui.horizontal(|ui| {
+                    ui.label(format!(
+                        "{} v{}",
+                        tr(lang, "Current:", "Hiện tại:"),
+                        env!("CARGO_PKG_VERSION")
+                    ));
+                    let checking = matches!(self.update_state, UpdateState::Checking);
                     if ui
-                        .link(RichText::new(link_label).color(crate::ACCENT_LIGHT))
+                        .add_enabled(
+                            !checking,
+                            egui::Button::new(tr(lang, "Check for updates", "Kiểm tra cập nhật")),
+                        )
                         .clicked()
                     {
-                        ctx.open_url(egui::OpenUrl::new_tab(url));
+                        self.update_state = UpdateState::Checking;
+                        self.update_check_was_auto = false;
+                        self.update_rx = Some(update::check_latest(ctx.clone()));
+                    }
+                });
+                ui.checkbox(
+                    &mut self.settings.auto_check_updates,
+                    tr(
+                        lang,
+                        "Check automatically on launch (hourly)",
+                        "Tự động kiểm tra khi mở app (mỗi giờ)",
+                    ),
+                );
+                match &self.update_state {
+                    UpdateState::Idle => {}
+                    UpdateState::Checking => {
+                        ui.label(tr(
+                            lang,
+                            "Checking GitHub Releases...",
+                            "Đang kiểm tra GitHub Releases...",
+                        ));
+                    }
+                    UpdateState::UpToDate => {
+                        ui.colored_label(
+                            crate::GOOD,
+                            tr(
+                                lang,
+                                "You are on the latest version.",
+                                "Bạn đang dùng bản mới nhất.",
+                            ),
+                        );
+                    }
+                    UpdateState::Available { version, url } => {
+                        let link_label = format!(
+                            "{} v{version}",
+                            tr(lang, "New version available:", "Có bản mới:")
+                        );
+                        if ui
+                            .link(RichText::new(link_label).color(crate::ACCENT_LIGHT))
+                            .clicked()
+                        {
+                            ctx.open_url(egui::OpenUrl::new_tab(url));
+                        }
+                    }
+                    UpdateState::Error(e) => {
+                        ui.colored_label(
+                            crate::WARN,
+                            format!("{}: {e}", tr(lang, "Check failed", "Kiểm tra lỗi")),
+                        );
                     }
                 }
-                UpdateState::Error(e) => {
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.checkbox(
+                        &mut self.show_log,
+                        tr(lang, "Show diagnostic log", "Hiện log diagnostics"),
+                    );
+                    if ui
+                        .button(tr(lang, "Copy diagnostics", "Sao chép diagnostics"))
+                        .clicked()
+                    {
+                        let report = self.build_diagnostics_report();
+                        ctx.copy_text(report);
+                        self.diag_copied = true;
+                    }
+                    if ui
+                        .button(tr(lang, "Report a bug on GitHub", "Báo bug trên GitHub"))
+                        .clicked()
+                    {
+                        ctx.open_url(egui::OpenUrl::new_tab(crash::bug_report_url()));
+                    }
+                });
+                if self.diag_copied {
                     ui.colored_label(
-                        crate::WARN,
-                        format!("{}: {e}", tr(lang, "Check failed", "Kiểm tra lỗi")),
+                        crate::GOOD,
+                        tr(lang, "Diagnostics copied.", "Đã sao chép diagnostics."),
                     );
                 }
-            }
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                ui.checkbox(&mut self.show_log, tr(lang, "Show diagnostic log", "Hiện log diagnostics"));
-                if ui
-                    .button(tr(lang, "Copy diagnostics", "Sao chép diagnostics"))
-                    .clicked()
-                {
-                    let report = self.build_diagnostics_report();
-                    ctx.copy_text(report);
-                    self.diag_copied = true;
-                }
-                if ui
-                    .button(tr(lang, "Report a bug on GitHub", "Báo bug trên GitHub"))
-                    .clicked()
-                {
-                    ctx.open_url(egui::OpenUrl::new_tab(crash::bug_report_url()));
-                }
+                ui.add_space(6.0);
+                ui.separator();
+                ui.vertical_centered(|ui| {
+                    ui.small(
+                        RichText::new(format!("Mirrovex {} - Kryvanta", env!("CARGO_PKG_VERSION")))
+                            .color(crate::DIM),
+                    );
+                });
             });
-            if self.diag_copied {
-                ui.colored_label(
-                    crate::GOOD,
-                    tr(lang, "Diagnostics copied.", "Đã sao chép diagnostics."),
-                );
-            }
-            ui.add_space(6.0);
-            ui.separator();
-            ui.vertical_centered(|ui| {
-                ui.small(
-                    RichText::new(format!(
-                        "Mirrovex {} - Kryvanta",
-                        env!("CARGO_PKG_VERSION")
-                    ))
-                    .color(crate::DIM),
-                );
-            });
-        });
         self.show_settings = open;
     }
 
@@ -2291,11 +2403,10 @@ impl eframe::App for MirrovexApp {
             return;
         }
         let mods = raw.modifiers;
-        for (was, now, name) in [
-            (self.prev_mods.alt, mods.alt, "AltLeft"),
-            (self.prev_mods.shift, mods.shift, "ShiftLeft"),
-            (self.prev_mods.ctrl, mods.ctrl, "ControlLeft"),
-        ] {
+        for ((name, now), (_, was)) in crate::app::modifier_states(&mods)
+            .into_iter()
+            .zip(crate::app::modifier_states(&self.prev_mods))
+        {
             if was != now {
                 self.game_key(name, now);
             }

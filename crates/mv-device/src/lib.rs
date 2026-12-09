@@ -112,11 +112,6 @@ pub fn app_data_dir(subdir: &str) -> std::path::PathBuf {
     base.unwrap_or_else(std::env::temp_dir).join(subdir)
 }
 
-/// Perform an HTTPS GET request using the already-bundled `idevice` HTTP client.
-pub async fn http_get(url: &str, user_agent: &str) -> Result<(u16, Vec<u8>), String> {
-    http_get_with_accept(url, user_agent, "*/*").await
-}
-
 pub async fn http_get_with_accept(
     url: &str,
     user_agent: &str,
@@ -671,7 +666,7 @@ async fn poll_orientation(
 }
 
 /// `displays[displayId == 1].currentOrientation` ("rot0" | "rot90" | "rot180" | "rot270") as
-/// degrees; rot270 is -90 (the landscape Free Fire uses, calibrated in R0).
+/// degrees; rot270 is -90 (the landscape orientation many games use).
 fn main_display_rotation(v: &plist::Value) -> Option<i32> {
     let displays = v.as_dictionary()?.get("displays")?.as_array()?;
     let main = displays

@@ -293,7 +293,7 @@ pub fn transfer_dropped_file(
     Ok((action, name))
 }
 
-pub(crate) fn encode_adb_input_text(text: &str) -> Result<String, String> {
+fn encode_adb_input_text(text: &str) -> Result<String, String> {
     let normalized = text.replace("\r\n", "\n").replace(['\r', '\n'], " ");
     let trimmed = normalized.trim_end();
     if trimmed.is_empty() {

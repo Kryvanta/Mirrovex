@@ -73,7 +73,7 @@ impl Orientation {
         let (u, v) = (p.u, p.v);
         match self {
             Self::Portrait => (u, v),
-            // Verified on device (R0, Free Fire): x = 1 - v, y = u.
+            // On-device calibrated CCW landscape mapping: x = 1 - v, y = u.
             Self::Ccw90 => (1.0 - v, u),
             Self::Cw90 => (v, 1.0 - u),
             Self::Rot180 => (1.0 - u, 1.0 - v),

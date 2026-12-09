@@ -45,6 +45,15 @@ pub enum Codec {
     H264,
 }
 
+impl Codec {
+    pub fn ffmpeg_format(self) -> &'static str {
+        match self {
+            Codec::Hevc => "hevc",
+            Codec::H264 => "h264",
+        }
+    }
+}
+
 impl Drop for Decoder {
     fn drop(&mut self) {
         self.stopped.store(true, Ordering::Relaxed);
@@ -146,10 +155,7 @@ fn spawn_ffmpeg_process(
     if hw_decode {
         args.extend(hwaccel().iter().map(|s| s.to_string()));
     }
-    let format = match codec {
-        Codec::Hevc => "hevc",
-        Codec::H264 => "h264",
-    };
+    let format = codec.ffmpeg_format();
     args.extend(
         [
             "-flags",
@@ -296,11 +302,6 @@ pub fn spawn(
     let stopped = Arc::new(AtomicBool::new(false));
     let shared_child: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
 
-    // MV_DUMP=path.h265 tees the exact Annex-B stream fed to the decoder (debugging).
-    let mut dump = std::env::var("MV_DUMP")
-        .ok()
-        .and_then(|p| std::fs::File::create(p).ok());
-
     let slot_sup = slot.clone();
     let lat_sup = latency_ms.clone();
     let stopped_sup = stopped.clone();
@@ -334,9 +335,6 @@ pub fn spawn(
                         close_active_process(&mut active, &child_sup);
                     }
                     VideoPacket::Data(buf) => {
-                        if let Some(f) = dump.as_mut() {
-                            let _ = f.write_all(&buf);
-                        }
                         if let Ok(mut rec_guard) = recorder.lock()
                             && let Some(rec) = rec_guard.as_mut()
                             && let Err(e) = rec.push(&buf)
