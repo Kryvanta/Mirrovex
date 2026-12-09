@@ -745,17 +745,8 @@ impl Engine {
                 }
             }
             CamState::FinishingEdge { at, pending } => {
-                let next_pending = [
-                    (pending[0] + d[0]).clamp(-CAM_MAX_PENDING, CAM_MAX_PENDING),
-                    (pending[1] + d[1]).clamp(-CAM_MAX_PENDING, CAM_MAX_PENDING),
-                ];
-                if !t.is_dirty() && now.saturating_duration_since(at) >= CAM_EDGE_HOLD {
-                    let _ = t.release(CAMERA_SLOT);
-                    self.cam = CamState::Recentering {
-                        at: now,
-                        pending: next_pending,
-                    };
-                } else {
+                let next_pending = Self::clamp_pending(pending, d);
+                if !self.try_finish_edge(at, next_pending, now, t) {
                     self.cam = CamState::FinishingEdge {
                         at,
                         pending: next_pending,
@@ -763,17 +754,8 @@ impl Engine {
                 }
             }
             CamState::Recentering { at, pending } => {
-                let next_pending = [
-                    (pending[0] + d[0]).clamp(-CAM_MAX_PENDING, CAM_MAX_PENDING),
-                    (pending[1] + d[1]).clamp(-CAM_MAX_PENDING, CAM_MAX_PENDING),
-                ];
-                if t.is_free(CAMERA_SLOT) && now.saturating_duration_since(at) >= CAM_RECENTER_GAP {
-                    self.put(t, CAMERA_SLOT, anchor);
-                    self.cam = CamState::Landing {
-                        at: now,
-                        pending: next_pending,
-                    };
-                } else {
+                let next_pending = Self::clamp_pending(pending, d);
+                if !self.try_recenter(at, next_pending, anchor, now, t) {
                     self.cam = CamState::Recentering {
                         at,
                         pending: next_pending,
@@ -781,13 +763,8 @@ impl Engine {
                 }
             }
             CamState::Landing { at, pending } => {
-                let next_pending = [
-                    (pending[0] + d[0]).clamp(-CAM_MAX_PENDING, CAM_MAX_PENDING),
-                    (pending[1] + d[1]).clamp(-CAM_MAX_PENDING, CAM_MAX_PENDING),
-                ];
-                if now.saturating_duration_since(at) >= CAM_SETTLE {
-                    self.apply_camera_move(anchor, next_pending, region, now, t);
-                } else {
+                let next_pending = Self::clamp_pending(pending, d);
+                if !self.try_settle(at, next_pending, anchor, region, now, t) {
                     self.cam = CamState::Landing {
                         at,
                         pending: next_pending,
@@ -798,28 +775,74 @@ impl Engine {
         }
     }
 
-    /// Call every loop iteration, after the previous touch frame went out.
-    pub fn tick(&mut self, now: Instant, t: &mut TouchState) {
-        if let CamState::FinishingEdge { at, pending } = self.cam
-            && !t.is_dirty()
-            && now.saturating_duration_since(at) >= CAM_EDGE_HOLD
-        {
+    fn clamp_pending(pending: [f32; 2], d: [f32; 2]) -> [f32; 2] {
+        [
+            (pending[0] + d[0]).clamp(-CAM_MAX_PENDING, CAM_MAX_PENDING),
+            (pending[1] + d[1]).clamp(-CAM_MAX_PENDING, CAM_MAX_PENDING),
+        ]
+    }
+
+    fn try_finish_edge(
+        &mut self,
+        at: Instant,
+        pending: [f32; 2],
+        now: Instant,
+        t: &mut TouchState,
+    ) -> bool {
+        if !t.is_dirty() && now.saturating_duration_since(at) >= CAM_EDGE_HOLD {
             let _ = t.release(CAMERA_SLOT);
             self.cam = CamState::Recentering { at: now, pending };
+            return true;
+        }
+        false
+    }
+
+    fn try_recenter(
+        &mut self,
+        at: Instant,
+        pending: [f32; 2],
+        anchor: [f32; 2],
+        now: Instant,
+        t: &mut TouchState,
+    ) -> bool {
+        if t.is_free(CAMERA_SLOT) && now.saturating_duration_since(at) >= CAM_RECENTER_GAP {
+            self.put(t, CAMERA_SLOT, anchor);
+            self.cam = CamState::Landing { at: now, pending };
+            return true;
+        }
+        false
+    }
+
+    fn try_settle(
+        &mut self,
+        at: Instant,
+        pending: [f32; 2],
+        anchor: [f32; 2],
+        region: [f32; 4],
+        now: Instant,
+        t: &mut TouchState,
+    ) -> bool {
+        if now.saturating_duration_since(at) >= CAM_SETTLE {
+            self.apply_camera_move(anchor, pending, region, now, t);
+            return true;
+        }
+        false
+    }
+
+    /// Call every loop iteration, after the previous touch frame went out.
+    pub fn tick(&mut self, now: Instant, t: &mut TouchState) {
+        if let CamState::FinishingEdge { at, pending } = self.cam {
+            let _ = self.try_finish_edge(at, pending, now, t);
         }
         if let CamState::Recentering { at, pending } = self.cam
-            && t.is_free(CAMERA_SLOT)
-            && now.saturating_duration_since(at) >= CAM_RECENTER_GAP
             && let Some(cam) = self.camera()
         {
-            self.put(t, CAMERA_SLOT, cam.anchor);
-            self.cam = CamState::Landing { at: now, pending };
+            let _ = self.try_recenter(at, pending, cam.anchor, now, t);
         }
         if let CamState::Landing { at, pending } = self.cam
-            && now.saturating_duration_since(at) >= CAM_SETTLE
             && let Some(cam) = self.camera()
         {
-            self.apply_camera_move(cam.anchor, pending, cam.region, now, t);
+            let _ = self.try_settle(at, pending, cam.anchor, cam.region, now, t);
         }
         if let CamState::Down { pos, last_move } = self.cam
             && now.saturating_duration_since(last_move) >= CAM_IDLE_RECENTER

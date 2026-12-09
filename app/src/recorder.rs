@@ -33,10 +33,7 @@ impl Recorder {
             fs::create_dir_all(parent)
                 .with_context(|| format!("create capture directory {}", parent.display()))?;
         }
-        let format = match codec {
-            decoder::Codec::Hevc => "hevc",
-            decoder::Codec::H264 => "h264",
-        };
+        let format = codec.ffmpeg_format();
         let mut child = decoder::ffmpeg_command()
             .args([
                 "-hide_banner",

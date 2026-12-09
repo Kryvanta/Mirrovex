@@ -434,13 +434,11 @@ impl Editor {
     /// Modifier keys arrive as modifier state, not key events.
     pub fn capture_modifiers(&mut self, before: egui::Modifiers, now: egui::Modifiers) {
         let Some(slot) = self.capture else { return };
-        let name = if !before.alt && now.alt {
-            "AltLeft"
-        } else if !before.shift && now.shift {
-            "ShiftLeft"
-        } else if !before.ctrl && now.ctrl {
-            "ControlLeft"
-        } else {
+        let Some(((name, _), _)) = crate::app::modifier_states(&now)
+            .into_iter()
+            .zip(crate::app::modifier_states(&before))
+            .find(|((_, is_now), (_, was))| !was && *is_now)
+        else {
             return;
         };
         self.capture = None;
