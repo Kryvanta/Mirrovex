@@ -1,11 +1,18 @@
 package dev.kryvanta.mirrovex;
 
+import android.content.ClipData;
+import android.content.Context;
 import android.hardware.display.DisplayManager;
 import android.hardware.display.VirtualDisplay;
 import android.hardware.input.InputManager;
+import android.media.AudioAttributes;
+import android.media.AudioFormat;
+import android.media.AudioManager;
+import android.media.AudioRecord;
 import android.media.MediaCodec;
 import android.media.MediaCodecInfo;
 import android.media.MediaFormat;
+import android.media.MediaRecorder;
 import android.net.LocalServerSocket;
 import android.net.LocalSocket;
 import android.os.Build;
@@ -26,20 +33,34 @@ import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.EOFException;
 import java.io.IOException;
+import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public final class Agent {
     private static final int MSG_VIDEO_CONFIG = 1;
     private static final int MSG_VIDEO_DATA = 2;
+    private static final int MSG_AUDIO_CONFIG = 3;
+    private static final int MSG_AUDIO_DATA = 4;
+    private static final int MSG_CLIPBOARD = 5;
+    private static final int MSG_ACTIVE_APP = 6;
 
     private static final int CMD_TOUCH_FRAME = 1;
     private static final int CMD_KEY_EVENT = 2;
+    private static final int CMD_SET_SCREEN_POWER = 3;
+    private static final int CMD_SET_CLIPBOARD = 4;
+    private static final int CMD_SET_AUDIO = 5;
+
+    private static final int AUDIO_SAMPLE_RATE = 48000;
+    private static final int AUDIO_CHANNELS = 2;
+    private static final int MAX_CLIPBOARD_BYTES = 64 * 1024;
 
     private static final int DISPLAY_TYPE_INTERNAL = 1;
     private static final int DISPLAY_STATE_ON = 2;
@@ -54,6 +75,19 @@ public final class Agent {
 
     private final Object videoWriteLock = new Object();
     private DataOutputStream videoOut;
+
+    private final Object audioLock = new Object();
+    private volatile boolean audioRunning = false;
+    private AudioRecord activeAudioRecord;
+    private AtomicBoolean activeAudioReleased;
+    private Thread audioThread;
+
+    private volatile boolean screenPowerOff = false;
+    private Context shellContext;
+    private Object clipboardService;
+    private Object activityTaskService;
+    private volatile String lastClipboardText = "";
+    private volatile String lastActivePackage = "";
 
     private final Object captureLock = new Object();
     private volatile MediaCodec codec;
@@ -168,6 +202,44 @@ public final class Agent {
         }
         injectInputMethod = inputManagerObj.getClass().getMethod("injectInputEvent", InputEvent.class, int.class);
         setDisplayIdMethod = InputEvent.class.getMethod("setDisplayId", int.class);
+        initShellContextAndClipboard();
+    }
+
+    private void initShellContextAndClipboard() {
+        try {
+            Class<?> atClass = Class.forName("android.app.ActivityThread");
+            Object at = atClass.getMethod("systemMain").invoke(null);
+            Object sysCtx = atClass.getMethod("getSystemContext").invoke(at);
+            if (sysCtx instanceof Context) {
+                Context base = (Context) sysCtx;
+                try {
+                    shellContext = base.createPackageContext("com.android.shell", Context.CONTEXT_IGNORE_SECURITY);
+                } catch (Throwable ignored) {
+                    shellContext = base;
+                }
+            }
+        } catch (Throwable t) {
+            System.err.println("mirrovex-agent shell context unavailable: " + t);
+        }
+        try {
+            Class<?> smClass = Class.forName("android.os.ServiceManager");
+            IBinder binder = (IBinder) smClass.getMethod("getService", String.class).invoke(null, "clipboard");
+            if (binder != null) {
+                Class<?> stubClass = Class.forName("android.content.IClipboard$Stub");
+                clipboardService = stubClass.getMethod("asInterface", IBinder.class).invoke(null, binder);
+            }
+        } catch (Throwable t) {
+            System.err.println("mirrovex-agent clipboard service unavailable: " + t);
+        }
+        try {
+            Class<?> smClass = Class.forName("android.os.ServiceManager");
+            IBinder atmBinder = (IBinder) smClass.getMethod("getService", String.class).invoke(null, "activity_task");
+            if (atmBinder != null) {
+                Class<?> atmStub = Class.forName("android.app.IActivityTaskManager$Stub");
+                activityTaskService = atmStub.getMethod("asInterface", IBinder.class).invoke(null, atmBinder);
+            }
+        } catch (Throwable ignored) {
+        }
     }
 
     private void run() throws Exception {
@@ -191,10 +263,22 @@ public final class Agent {
                 monitorThread.setDaemon(true);
                 monitorThread.start();
 
+                Thread clipThread = new Thread(this::monitorClipboardLoop, "mv-clipboard-monitor");
+                clipThread.setDaemon(true);
+                clipThread.start();
+
+                Thread appThread = new Thread(this::monitorActiveAppLoop, "mv-app-monitor");
+                appThread.setDaemon(true);
+                appThread.start();
+
                 readControlLoop(controlIn);
             } finally {
                 running = false;
                 activeControlSocket = null;
+                stopAudioCapture();
+                if (screenPowerOff) {
+                    setScreenPowerMode(true);
+                }
                 cancelAllPointers();
                 stopCapture();
             }
@@ -664,6 +748,27 @@ public final class Agent {
                 } else if (cmd == CMD_KEY_EVENT) {
                     int keyCode = in.readInt();
                     injectKey(activeDisplay.displayId, keyCode);
+                } else if (cmd == CMD_SET_SCREEN_POWER) {
+                    boolean powerOn = in.readUnsignedByte() != 0;
+                    setScreenPowerMode(powerOn);
+                } else if (cmd == CMD_SET_CLIPBOARD) {
+                    int len = in.readInt();
+                    if (len < 0 || len > MAX_CLIPBOARD_BYTES) {
+                        System.err.println("mirrovex-agent invalid clipboard len: " + len);
+                        break;
+                    }
+                    byte[] raw = new byte[len];
+                    in.readFully(raw);
+                    boolean paste = in.readUnsignedByte() != 0;
+                    String text = new String(raw, StandardCharsets.UTF_8);
+                    setDeviceClipboard(text, paste);
+                } else if (cmd == CMD_SET_AUDIO) {
+                    boolean enable = in.readUnsignedByte() != 0;
+                    if (enable) {
+                        startAudioCapture();
+                    } else {
+                        stopAudioCapture();
+                    }
                 } else {
                     System.err.println("mirrovex-agent unknown command: " + cmd);
                     break;
@@ -866,6 +971,411 @@ public final class Agent {
                 injectInputMethod.invoke(inputManagerObj, ev, 0);
             } catch (Throwable t) {
                 System.err.println("mirrovex-agent injectKey failed: " + t);
+            }
+        }
+    }
+
+    // ---- Screen Power (Android 10-16 via DisplayControl / SurfaceControl) ----
+
+    private IBinder getPhysicalDisplayToken() {
+        String[] owners = new String[]{
+                "com.android.server.display.DisplayControl",
+                "android.view.SurfaceControl"
+        };
+        for (String clsName : owners) {
+            try {
+                Class<?> cls = Class.forName(clsName);
+                Method getIds = cls.getMethod("getPhysicalDisplayIds");
+                long[] ids = (long[]) getIds.invoke(null);
+                if (ids != null && ids.length > 0) {
+                    Method getToken = cls.getMethod("getPhysicalDisplayToken", long.class);
+                    IBinder token = (IBinder) getToken.invoke(null, ids[0]);
+                    if (token != null) {
+                        return token;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        try {
+            Class<?> sc = Class.forName("android.view.SurfaceControl");
+            return (IBinder) sc.getMethod("getInternalDisplayToken").invoke(null);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private void setScreenPowerMode(boolean on) {
+        IBinder token = getPhysicalDisplayToken();
+        if (token == null) {
+            System.err.println("mirrovex-agent: no physical display token for screen power");
+            return;
+        }
+        int mode = on ? 2 : 0; // POWER_MODE_NORMAL = 2, POWER_MODE_OFF = 0
+        try {
+            Class<?> sc = Class.forName("android.view.SurfaceControl");
+            sc.getMethod("setDisplayPowerMode", IBinder.class, int.class).invoke(null, token, mode);
+            screenPowerOff = !on;
+        } catch (Throwable t) {
+            System.err.println("mirrovex-agent setDisplayPowerMode(" + on + ") failed: " + t);
+        }
+    }
+
+    // ---- Two-way Clipboard ----
+
+    private String readDeviceClipboard() {
+        Object svc = clipboardService;
+        if (svc == null) {
+            return null;
+        }
+        try {
+            ClipData clip = null;
+            for (Method m : svc.getClass().getMethods()) {
+                if (!"getPrimaryClip".equals(m.getName())) {
+                    continue;
+                }
+                Class<?>[] p = m.getParameterTypes();
+                try {
+                    if (p.length == 1 && p[0] == String.class) {
+                        clip = (ClipData) m.invoke(svc, "com.android.shell");
+                        break;
+                    } else if (p.length == 2 && p[0] == String.class && p[1] == int.class) {
+                        clip = (ClipData) m.invoke(svc, "com.android.shell", 0);
+                        break;
+                    } else if (p.length == 3 && p[0] == String.class && p[1] == String.class && p[2] == int.class) {
+                        clip = (ClipData) m.invoke(svc, "com.android.shell", null, 0);
+                        break;
+                    } else if (p.length == 4 && p[0] == String.class && p[1] == String.class && p[2] == int.class && p[3] == int.class) {
+                        clip = (ClipData) m.invoke(svc, "com.android.shell", null, 0, 0);
+                        break;
+                    } else if (p.length == 5 && p[0] == String.class && p[1] == String.class && p[2] == int.class && p[3] == int.class && p[4] == boolean.class) {
+                        clip = (ClipData) m.invoke(svc, "com.android.shell", null, 0, 0, true);
+                        break;
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            if (clip != null && clip.getItemCount() > 0) {
+                CharSequence cs = clip.getItemAt(0).getText();
+                if (cs != null) {
+                    return cs.toString();
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private void setDeviceClipboard(String text, boolean paste) {
+        Object svc = clipboardService;
+        if (svc == null) {
+            return;
+        }
+        lastClipboardText = text;
+        ClipData clip = ClipData.newPlainText("Mirrovex", text);
+        boolean ok = false;
+        for (Method m : svc.getClass().getMethods()) {
+            if (!"setPrimaryClip".equals(m.getName())) {
+                continue;
+            }
+            Class<?>[] p = m.getParameterTypes();
+            try {
+                if (p.length == 2 && p[0] == ClipData.class && p[1] == String.class) {
+                    m.invoke(svc, clip, "com.android.shell");
+                    ok = true;
+                    break;
+                } else if (p.length == 3 && p[0] == ClipData.class && p[1] == String.class && p[2] == int.class) {
+                    m.invoke(svc, clip, "com.android.shell", 0);
+                    ok = true;
+                    break;
+                } else if (p.length == 4 && p[0] == ClipData.class && p[1] == String.class && p[2] == String.class && p[3] == int.class) {
+                    m.invoke(svc, clip, "com.android.shell", null, 0);
+                    ok = true;
+                    break;
+                } else if (p.length == 5 && p[0] == ClipData.class && p[1] == String.class && p[2] == String.class && p[3] == int.class && p[4] == int.class) {
+                    m.invoke(svc, clip, "com.android.shell", null, 0, 0);
+                    ok = true;
+                    break;
+                } else if (p.length == 6 && p[0] == ClipData.class && p[1] == String.class && p[2] == String.class && p[3] == int.class && p[4] == int.class && p[5] == boolean.class) {
+                    m.invoke(svc, clip, "com.android.shell", null, 0, 0, true);
+                    ok = true;
+                    break;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        if (ok && paste) {
+            injectKey(activeDisplay.displayId, KeyEvent.KEYCODE_PASTE);
+        }
+    }
+
+    private void monitorClipboardLoop() {
+        String initial = readDeviceClipboard();
+        if (initial != null) {
+            lastClipboardText = initial;
+        }
+        while (running) {
+            try {
+                Thread.sleep(750);
+            } catch (InterruptedException ignored) {
+                break;
+            }
+            if (!running) {
+                break;
+            }
+            String cur = readDeviceClipboard();
+            if (cur != null && !cur.isEmpty() && !cur.equals(lastClipboardText)) {
+                lastClipboardText = cur;
+                byte[] utf8 = cur.getBytes(StandardCharsets.UTF_8);
+                if (utf8.length <= MAX_CLIPBOARD_BYTES) {
+                    try {
+                        sendVideoFrame(MSG_CLIPBOARD, utf8, utf8.length);
+                    } catch (IOException ignored) {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    private String readForegroundPackage() {
+        Object atm = activityTaskService;
+        if (atm == null) {
+            return null;
+        }
+        try {
+            List<?> tasks = null;
+            for (Method m : atm.getClass().getMethods()) {
+                if (!"getTasks".equals(m.getName())) {
+                    continue;
+                }
+                Class<?>[] p = m.getParameterTypes();
+                try {
+                    if (p.length == 1 && p[0] == int.class) {
+                        tasks = (List<?>) m.invoke(atm, 1);
+                        break;
+                    } else if (p.length == 3 && p[0] == int.class && p[1] == boolean.class && p[2] == boolean.class) {
+                        tasks = (List<?>) m.invoke(atm, 1, false, false);
+                        break;
+                    } else if (p.length == 4 && p[0] == int.class && p[1] == boolean.class && p[2] == boolean.class && p[3] == int.class) {
+                        tasks = (List<?>) m.invoke(atm, 1, false, false, activeDisplay.displayId);
+                        break;
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            if (tasks != null && !tasks.isEmpty()) {
+                Object task = tasks.get(0);
+                if (task != null) {
+                    Field f = findField(task.getClass(), "topActivity");
+                    if (f == null) {
+                        f = findField(task.getClass(), "baseActivity");
+                    }
+                    if (f != null) {
+                        Object comp = f.get(task);
+                        if (comp != null) {
+                            Method getPkg = comp.getClass().getMethod("getPackageName");
+                            Object pkg = getPkg.invoke(comp);
+                            if (pkg instanceof String) {
+                                return (String) pkg;
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private void monitorActiveAppLoop() {
+        while (running) {
+            String pkg = readForegroundPackage();
+            if (pkg != null && !pkg.isEmpty() && !pkg.equals(lastActivePackage)) {
+                lastActivePackage = pkg;
+                byte[] utf8 = pkg.getBytes(StandardCharsets.UTF_8);
+                if (utf8.length <= 512) {
+                    try {
+                        sendVideoFrame(MSG_ACTIVE_APP, utf8, utf8.length);
+                    } catch (IOException ignored) {
+                        break;
+                    }
+                }
+            }
+            try {
+                Thread.sleep(900);
+            } catch (InterruptedException ignored) {
+                break;
+            }
+        }
+    }
+
+    // ---- Android System Audio Capture (PCM s16le 48kHz stereo over USB) ----
+
+    private AudioAttributes buildSubmixAttributes() throws Exception {
+        AudioAttributes.Builder attrBuilder = new AudioAttributes.Builder();
+        AudioAttributes.Builder.class
+                .getMethod("setInternalCapturePreset", int.class)
+                .invoke(attrBuilder, MediaRecorder.AudioSource.REMOTE_SUBMIX);
+        return attrBuilder.build();
+    }
+
+    private AudioRecord buildAudioRecord(AudioFormat format, int bufSize) {
+        try {
+            AudioRecord.Builder b = new AudioRecord.Builder();
+            if (Build.VERSION.SDK_INT >= 31 && shellContext != null) {
+                AudioRecord.Builder.class.getMethod("setContext", Context.class).invoke(b, shellContext);
+            }
+            AudioRecord rec = b
+                    .setAudioSource(MediaRecorder.AudioSource.REMOTE_SUBMIX)
+                    .setAudioFormat(format)
+                    .setBufferSizeInBytes(bufSize)
+                    .build();
+            if (rec.getState() == AudioRecord.STATE_INITIALIZED) {
+                return rec;
+            }
+            rec.release();
+        } catch (Throwable t) {
+            System.err.println("mirrovex-agent audio attempt 1 failed: " + t);
+        }
+
+        try {
+            AudioRecord.Builder b = new AudioRecord.Builder();
+            if (Build.VERSION.SDK_INT >= 31 && shellContext != null) {
+                AudioRecord.Builder.class.getMethod("setContext", Context.class).invoke(b, shellContext);
+            }
+            AudioRecord.Builder.class
+                    .getMethod("setAudioAttributes", AudioAttributes.class)
+                    .invoke(b, buildSubmixAttributes());
+            AudioRecord rec = b
+                    .setAudioFormat(format)
+                    .setBufferSizeInBytes(bufSize)
+                    .build();
+            if (rec.getState() == AudioRecord.STATE_INITIALIZED) {
+                return rec;
+            }
+            rec.release();
+        } catch (Throwable t) {
+            System.err.println("mirrovex-agent audio attempt 2 failed: " + t);
+        }
+
+        try {
+            Constructor<AudioRecord> ctor = AudioRecord.class.getDeclaredConstructor(
+                    AudioAttributes.class, AudioFormat.class, int.class, int.class
+            );
+            ctor.setAccessible(true);
+            AudioRecord rec = ctor.newInstance(
+                    buildSubmixAttributes(), format, bufSize, AudioManager.AUDIO_SESSION_ID_GENERATE
+            );
+            if (rec.getState() == AudioRecord.STATE_INITIALIZED) {
+                return rec;
+            }
+            rec.release();
+        } catch (Throwable t) {
+            System.err.println("mirrovex-agent audio attempt 3 failed: " + t);
+        }
+        return null;
+    }
+
+    private void startAudioCapture() {
+        stopAudioCapture();
+        int channelMask = AudioFormat.CHANNEL_IN_STEREO;
+        int encoding = AudioFormat.ENCODING_PCM_16BIT;
+        int minBuf = AudioRecord.getMinBufferSize(AUDIO_SAMPLE_RATE, channelMask, encoding);
+        if (minBuf <= 0) {
+            System.err.println("mirrovex-agent audio minBuf invalid: " + minBuf);
+            return;
+        }
+        int frameBytes = (AUDIO_SAMPLE_RATE / 50) * AUDIO_CHANNELS * 2; // 20ms = 3840 bytes
+        int bufSize = Math.max(minBuf * 2, frameBytes * 4);
+        AudioFormat format = new AudioFormat.Builder()
+                .setEncoding(encoding)
+                .setSampleRate(AUDIO_SAMPLE_RATE)
+                .setChannelMask(channelMask)
+                .build();
+        AudioRecord record = buildAudioRecord(format, bufSize);
+        if (record == null) {
+            System.err.println("mirrovex-agent: audio capture unavailable on this device");
+            return;
+        }
+        AtomicBoolean released = new AtomicBoolean(false);
+        synchronized (audioLock) {
+            audioRunning = true;
+            activeAudioRecord = record;
+            activeAudioReleased = released;
+        }
+        try {
+            byte[] cfg = ByteBuffer.allocate(6)
+                    .putInt(AUDIO_SAMPLE_RATE)
+                    .putShort((short) AUDIO_CHANNELS)
+                    .array();
+            sendVideoFrame(MSG_AUDIO_CONFIG, cfg, cfg.length);
+            record.startRecording();
+        } catch (Throwable t) {
+            System.err.println("mirrovex-agent audio start failed: " + t);
+            stopAudioCapture();
+            return;
+        }
+        Thread worker = new Thread(() -> {
+            byte[] pcm = new byte[frameBytes];
+            try {
+                while (running && audioRunning) {
+                    int n = record.read(pcm, 0, pcm.length, AudioRecord.READ_BLOCKING);
+                    if (n <= 0) {
+                        break;
+                    }
+                    sendVideoFrame(MSG_AUDIO_DATA, pcm, n);
+                }
+            } catch (Throwable ignored) {
+            } finally {
+                try {
+                    record.stop();
+                } catch (Throwable ignored) {
+                }
+                if (released.compareAndSet(false, true)) {
+                    try {
+                        record.release();
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+        }, "mv-audio-cap");
+        worker.setDaemon(true);
+        synchronized (audioLock) {
+            audioThread = worker;
+        }
+        worker.start();
+    }
+
+    private void stopAudioCapture() {
+        AudioRecord rec;
+        AtomicBoolean rel;
+        Thread worker;
+        synchronized (audioLock) {
+            audioRunning = false;
+            rec = activeAudioRecord;
+            activeAudioRecord = null;
+            rel = activeAudioReleased;
+            activeAudioReleased = null;
+            worker = audioThread;
+            audioThread = null;
+        }
+        if (rec != null) {
+            try {
+                rec.stop();
+            } catch (Throwable ignored) {
+            }
+        }
+        if (worker != null && worker != Thread.currentThread()) {
+            try {
+                worker.join(400);
+            } catch (InterruptedException ignored) {
+            }
+        }
+        if (rec != null && (rel == null || rel.compareAndSet(false, true))) {
+            try {
+                rec.release();
+            } catch (Throwable ignored) {
             }
         }
     }

@@ -36,6 +36,24 @@ pub struct DeviceCapabilities {
     pub multi_touch: bool,
     pub manual_rotate: bool,
     pub android_nav: bool,
+    pub audio: bool,
+    pub screen_power: bool,
+    pub clipboard: bool,
+}
+
+/// Audio configuration or PCM chunk (signed 16-bit little-endian) streamed from the device.
+#[derive(Debug, Clone)]
+pub enum AudioPacket {
+    Config { sample_rate: u32, channels: u16 },
+    Pcm(Vec<u8>),
+}
+
+/// Control commands from the app to the device backend.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeviceControl {
+    SetScreenPower(bool),
+    SetClipboard { text: String, paste: bool },
+    SetAudio(bool),
 }
 
 /// Chunk or stream boundary sent from a device backend to the video decoder.
@@ -60,16 +78,24 @@ pub enum DeviceEvent {
     Disconnected(String),
     /// The device's UI orientation changed: degrees CCW from native portrait (0, 90, 180, -90).
     Rotation(i32),
+    /// Device clipboard updated to UTF-8 text.
+    Clipboard(String),
+    /// Foreground Android package changed (e.g. `com.dts.freefireth`).
+    ActiveApp(String),
 }
 
 /// Channels the app hands to [`run`].
 pub struct DeviceIo {
     /// Annex-B video bytes (plus stream reset markers) for the decoder.
     pub video: std::sync::mpsc::SyncSender<VideoPacket>,
+    /// Optional PCM audio stream from the device to the audio player / recorder.
+    pub audio: Option<std::sync::mpsc::SyncSender<AudioPacket>>,
     /// Touch frames from the app: each is the full contact list for one report.
     pub touches: mpsc::UnboundedReceiver<Vec<Contact>>,
     /// Hardware or navigation buttons to press.
     pub buttons: mpsc::UnboundedReceiver<Button>,
+    /// Auxiliary device controls (screen power, clipboard, audio toggle).
+    pub controls: mpsc::UnboundedReceiver<DeviceControl>,
     pub events: std::sync::mpsc::Sender<DeviceEvent>,
     /// Set by the app before restarting or shutting down so stale backends stop immediately.
     pub cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -243,6 +269,7 @@ pub async fn run(mut io: DeviceIo) {
         // Drop touches queued while we were down: replaying them later would be wrong.
         while io.touches.try_recv().is_ok() {}
         while io.buttons.try_recv().is_ok() {}
+        while io.controls.try_recv().is_ok() {}
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
 }
@@ -407,6 +434,9 @@ async fn session(io: &mut DeviceIo, send: &impl Fn(DeviceEvent)) -> Result<Strin
             multi_touch: true,
             manual_rotate: true,
             android_nav: false,
+            audio: false,
+            screen_power: false,
+            clipboard: false,
         },
     });
     log::info!(

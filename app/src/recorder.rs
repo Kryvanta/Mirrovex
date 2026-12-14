@@ -3,9 +3,14 @@
 use std::{
     fs::{self, File},
     io::{BufWriter, Write},
+    net::TcpListener,
     path::{Path, PathBuf},
     process::{Child, Stdio},
-    sync::{Arc, Mutex, mpsc},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread::{self, JoinHandle},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -31,16 +36,35 @@ fn rotation_metadata_degrees(orientation: Orientation) -> Option<&'static str> {
 pub struct Recorder {
     path: PathBuf,
     tx: Option<mpsc::SyncSender<Vec<u8>>>,
+    audio_tx: Option<mpsc::SyncSender<Vec<u8>>>,
     writer: Option<JoinHandle<Result<bool>>>,
+    audio_writer: Option<JoinHandle<()>>,
     child: Child,
 }
 
 impl Recorder {
-    pub fn start(path: PathBuf, codec: decoder::Codec, orientation: Orientation) -> Result<Self> {
+    pub fn start(
+        path: PathBuf,
+        codec: decoder::Codec,
+        orientation: Orientation,
+        audio_format: Option<(u32, u16)>,
+    ) -> Result<Self> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)
                 .with_context(|| format!("create capture directory {}", parent.display()))?;
         }
+        let started_keyframe_flag = Arc::new(AtomicBool::new(false));
+        let mut audio_tx: Option<mpsc::SyncSender<Vec<u8>>> = None;
+        let mut audio_writer: Option<JoinHandle<()>> = None;
+        let audio_listener = if audio_format.is_some() {
+            Some(
+                TcpListener::bind("127.0.0.1:0")
+                    .context("bind local audio mux socket for recording")?,
+            )
+        } else {
+            None
+        };
+
         let format = codec.ffmpeg_format();
         let mut cmd = decoder::ffmpeg_command();
         cmd.args([
@@ -54,13 +78,58 @@ impl Recorder {
             format,
             "-i",
             "pipe:0",
-            "-c:v",
-            "copy",
         ]);
+        if let (Some((sr, ch)), Some(listener)) = (audio_format, audio_listener.as_ref()) {
+            let port = listener.local_addr()?.port();
+            cmd.args([
+                "-thread_queue_size",
+                "256",
+                "-use_wallclock_as_timestamps",
+                "1",
+                "-f",
+                "s16le",
+                "-ar",
+                &sr.to_string(),
+                "-ac",
+                &ch.to_string(),
+                "-i",
+                &format!("tcp://127.0.0.1:{port}"),
+            ]);
+        }
+        cmd.args(["-c:v", "copy"]);
+        if audio_format.is_some() {
+            cmd.args(["-c:a", "aac", "-b:a", "192k", "-shortest"]);
+        }
         if let Some(rot) = rotation_metadata_degrees(orientation) {
             cmd.args(["-metadata:s:v:0", &format!("rotate={rot}")]);
         }
         cmd.args(["-movflags", "+faststart"]).arg(&path);
+
+        if let Some(listener) = audio_listener {
+            let (atx, arx) = mpsc::sync_channel::<Vec<u8>>(64);
+            let kf_flag = started_keyframe_flag.clone();
+            let handle = thread::Builder::new()
+                .name("record-audio-writer".into())
+                .spawn(move || {
+                    let _ = listener.set_nonblocking(false);
+                    if let Ok((mut stream, _)) = listener.accept() {
+                        let _ = stream.set_nodelay(true);
+                        while let Ok(chunk) = arx.recv() {
+                            if !kf_flag.load(Ordering::Relaxed) {
+                                continue;
+                            }
+                            if stream.write_all(&chunk).is_err() {
+                                break;
+                            }
+                        }
+                        let _ = stream.flush();
+                    }
+                })
+                .context("cannot spawn audio recorder writer thread")?;
+            audio_tx = Some(atx);
+            audio_writer = Some(handle);
+        }
+
         let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -69,6 +138,7 @@ impl Recorder {
             .context("cannot start ffmpeg for recording")?;
         let mut stdin = child.stdin.take().context("missing recorder stdin pipe")?;
         let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(32);
+        let kf_flag = started_keyframe_flag;
         let writer = thread::Builder::new()
             .name("record-writer".into())
             .spawn(move || -> Result<bool> {
@@ -90,6 +160,7 @@ impl Recorder {
                             stdin.write_all(&cached_params)?;
                         }
                         started_keyframe = true;
+                        kf_flag.store(true, Ordering::Relaxed);
                     }
                     stdin.write_all(&chunk)?;
                 }
@@ -101,7 +172,9 @@ impl Recorder {
         Ok(Self {
             path,
             tx: Some(tx),
+            audio_tx,
             writer: Some(writer),
+            audio_writer,
             child,
         })
     }
@@ -121,8 +194,21 @@ impl Recorder {
         }
     }
 
+    /// Non-blocking audio PCM enqueue for recordings with USB audio.
+    pub fn try_push_audio(&self, pcm: &[u8]) -> Result<()> {
+        let Some(tx) = self.audio_tx.as_ref() else {
+            return Ok(());
+        };
+        match tx.try_send(pcm.to_vec()) {
+            Ok(()) => Ok(()),
+            Err(mpsc::TrySendError::Full(_)) => Ok(()),
+            Err(mpsc::TrySendError::Disconnected(_)) => Ok(()),
+        }
+    }
+
     pub fn stop(mut self) -> Result<PathBuf> {
         drop(self.tx.take());
+        drop(self.audio_tx.take());
         let started_keyframe = match self.writer.take() {
             Some(handle) => match handle.join() {
                 Ok(Ok(v)) => v,
@@ -153,6 +239,9 @@ impl Recorder {
             }
             std::thread::sleep(Duration::from_millis(25));
         };
+        if let Some(handle) = self.audio_writer.take() {
+            let _ = handle.join();
+        }
         if !started_keyframe {
             let _ = fs::remove_file(&self.path);
             bail!("no keyframe received before recording stopped");
@@ -167,11 +256,15 @@ impl Recorder {
 impl Drop for Recorder {
     fn drop(&mut self) {
         drop(self.tx.take());
+        drop(self.audio_tx.take());
         if matches!(self.child.try_wait(), Ok(None)) {
             let _ = self.child.kill();
             let _ = self.child.wait();
         }
         if let Some(handle) = self.writer.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.audio_writer.take() {
             let _ = handle.join();
         }
     }

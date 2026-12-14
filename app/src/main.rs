@@ -9,11 +9,14 @@
 
 mod android;
 mod app;
+mod audio;
+mod continuity;
 mod crash;
 mod decoder;
 mod editor;
 mod logbuf;
 mod recorder;
+mod renderer;
 mod update;
 
 use std::sync::Arc;
@@ -50,18 +53,21 @@ fn mono_font() -> Option<Vec<u8>> {
     }
 }
 
-// Pure Dark tokens shared with Lunixis, Olyvexis, and iDesk.
-pub const PAGE: egui::Color32 = egui::Color32::from_rgb(0x00, 0x00, 0x00);
-const CARD: egui::Color32 = egui::Color32::from_rgb(0x10, 0x10, 0x10);
-pub const RAISED: egui::Color32 = egui::Color32::from_rgb(0x21, 0x21, 0x21);
-const CONTROL: egui::Color32 = egui::Color32::from_rgb(0x29, 0x29, 0x29);
-pub const HAIRLINE: egui::Color32 = egui::Color32::from_rgb(0x26, 0x26, 0x26);
+// Kryvanta Design System v1.0 tokens shared with Lunixis, Olyvexis, and iDesk.
+pub const PAGE: egui::Color32 = egui::Color32::from_rgb(0x09, 0x0A, 0x0D);
+const CARD: egui::Color32 = egui::Color32::from_rgb(0x12, 0x14, 0x1A);
+pub const RAISED: egui::Color32 = egui::Color32::from_rgb(0x1B, 0x1E, 0x27);
+const CONTROL: egui::Color32 = egui::Color32::from_rgb(0x25, 0x2A, 0x36);
+pub const HAIRLINE: egui::Color32 = egui::Color32::from_rgb(0x2A, 0x30, 0x3E);
+pub const GLASS_BG: egui::Color32 = egui::Color32::from_rgba_premultiplied(15, 17, 22, 0xD8);
+pub const GLASS_BORDER: egui::Color32 =
+    egui::Color32::from_rgba_premultiplied(0x24, 0x24, 0x24, 0x24);
 pub const ACCENT: egui::Color32 = egui::Color32::from_rgb(0x0A, 0x84, 0xFF);
 pub const ACCENT_LIGHT: egui::Color32 = egui::Color32::from_rgb(0x40, 0x9C, 0xFF);
 pub const GOOD: egui::Color32 = egui::Color32::from_rgb(0x30, 0xD1, 0x58);
 pub const WARN: egui::Color32 = egui::Color32::from_rgb(0xFF, 0x9F, 0x0A);
 pub const BAD: egui::Color32 = egui::Color32::from_rgb(0xFF, 0x45, 0x3A);
-pub const DIM: egui::Color32 = egui::Color32::from_rgb(0xAB, 0xAB, 0xAB);
+pub const DIM: egui::Color32 = egui::Color32::from_rgb(0x9E, 0xA6, 0xB8);
 /// Radius scale (points): small controls, sections/windows, cards.
 pub const R_SMALL: u8 = 8;
 const R_SECTION: u8 = 16;

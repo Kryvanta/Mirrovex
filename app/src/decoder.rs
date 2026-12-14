@@ -1,5 +1,7 @@
-//! Video decoder: pipes Annex-B HEVC or H.264 into `ffmpeg` and reads raw RGB24 frames
-//! back. Hardware decode (VideoToolbox on macOS, D3D11VA on Windows) keeps it cheap.
+//! Engine 3.0 video decoder: pipes Annex-B HEVC or H.264 into `ffmpeg` and reads raw
+//! YUV420p planar frames back (1.5 bytes/pixel - 62% less pipe bandwidth than RGBA and zero
+//! CPU RGB conversion). Hardware decode (VideoToolbox on macOS, D3D11VA on Windows) feeds
+//! the GPU YUV-to-RGB shader in `renderer.rs`.
 //!
 //! Supports seamless stream resets (e.g. Android rotation or foldable display transitions)
 //! by restarting `ffmpeg` while keeping the same [`SharedFrame`] and [`VideoPacket`] channel.
@@ -19,14 +21,72 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use eframe::egui::{self, ColorImage};
+use eframe::egui::{self, Color32, ColorImage};
 use mv_device::VideoPacket;
 
 use crate::recorder::{self, SharedRecorder};
 
+/// Planar YUV420p decoded frame in the device's native buffer orientation.
+pub struct YuvFrame {
+    pub seq: u64,
+    pub width: usize,
+    pub height: usize,
+    /// Contiguous Y, then U (w/2 * h/2), then V (w/2 * h/2) bytes.
+    pub data: Vec<u8>,
+}
+
+impl YuvFrame {
+    pub fn y_plane(&self) -> &[u8] {
+        &self.data[..self.width * self.height]
+    }
+
+    pub fn u_plane(&self) -> &[u8] {
+        let y_len = self.width * self.height;
+        let uv_len = (self.width / 2) * (self.height / 2);
+        &self.data[y_len..y_len + uv_len]
+    }
+
+    pub fn v_plane(&self) -> &[u8] {
+        let y_len = self.width * self.height;
+        let uv_len = (self.width / 2) * (self.height / 2);
+        &self.data[y_len + uv_len..y_len + uv_len * 2]
+    }
+
+    /// On-demand CPU BT.709 conversion (used only for PNG screenshots or software fallback).
+    pub fn to_color_image(&self) -> ColorImage {
+        let w = self.width;
+        let h = self.height;
+        let cw = w / 2;
+        let y_plane = self.y_plane();
+        let u_plane = self.u_plane();
+        let v_plane = self.v_plane();
+        let mut pixels = vec![Color32::BLACK; w * h];
+        for row in 0..h {
+            let y_row = &y_plane[row * w..(row + 1) * w];
+            let uv_row_off = (row / 2) * cw;
+            let dst_row = &mut pixels[row * w..(row + 1) * w];
+            for col in 0..w {
+                let y = (y_row[col] as i32 - 16).max(0);
+                let u = u_plane[uv_row_off + (col / 2)] as i32 - 128;
+                let v = v_plane[uv_row_off + (col / 2)] as i32 - 128;
+                // BT.709 limited-range integer approximation
+                let c = y * 298;
+                let r = ((c + 459 * v + 128) >> 8).clamp(0, 255) as u8;
+                let g = ((c - 55 * u - 136 * v + 128) >> 8).clamp(0, 255) as u8;
+                let b = ((c + 541 * u + 128) >> 8).clamp(0, 255) as u8;
+                dst_row[col] = Color32::from_rgb(r, g, b);
+            }
+        }
+        ColorImage {
+            size: [w, h],
+            pixels,
+        }
+    }
+}
+
 /// A decoded frame in the device's native buffer orientation.
 pub struct Frame {
-    pub image: Arc<ColorImage>,
+    pub yuv: Arc<YuvFrame>,
 }
 
 /// Newest decoded frame, taken (moved out) by the GUI - never a queue.
@@ -39,7 +99,7 @@ pub struct Decoder {
     child: Arc<Mutex<Option<Child>>>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Codec {
     Hevc,
     H264,
@@ -190,7 +250,7 @@ fn spawn_ffmpeg_process(
             "-fps_mode",
             "passthrough",
             "-pix_fmt",
-            "rgb24",
+            "yuv420p",
             "-f",
             "rawvideo",
             "pipe:1",
@@ -251,10 +311,17 @@ fn spawn_ffmpeg_process(
         .name("ffmpeg-out".into())
         .spawn(move || {
             let Ok((w, h)) = size_rx.recv() else { return };
-            log::info!("decoder output {w}x{h}");
-            let mut bytes = vec![0u8; w * h * 3];
+            // YUV420p requires even dimensions; ffmpeg guarantees this for H.264/HEVC.
+            let y_len = w * h;
+            let uv_len = (w / 2) * (h / 2);
+            let frame_len = y_len + uv_len * 2;
+            log::info!("Engine 3.0 decoder output {w}x{h} yuv420p ({frame_len} B/frame)");
             let mut seq = 0u64;
-            while stdout.read_exact(&mut bytes).is_ok() {
+            loop {
+                let mut bytes = vec![0u8; frame_len];
+                if stdout.read_exact(&mut bytes).is_err() {
+                    break;
+                }
                 seq += 1;
                 if let Some(sent_at) = ts_out.lock().unwrap_or_else(|e| e.into_inner()).pop_front()
                 {
@@ -263,8 +330,13 @@ fn spawn_ffmpeg_process(
                         Ordering::Relaxed,
                     );
                 }
-                let image = Arc::new(ColorImage::from_rgb([w, h], &bytes));
-                *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(Frame { image });
+                let yuv = Arc::new(YuvFrame {
+                    seq,
+                    width: w,
+                    height: h,
+                    data: bytes,
+                });
+                *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(Frame { yuv });
                 repaint.request_repaint();
             }
             log::info!("decoder stopped after {seq} frames");

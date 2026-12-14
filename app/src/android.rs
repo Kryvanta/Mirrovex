@@ -14,7 +14,8 @@ use std::{
 };
 
 use mv_device::{
-    Button, DeviceCapabilities, DeviceEvent, DeviceIo, VideoPacket, coalesce_pending_touch,
+    AudioPacket, Button, DeviceCapabilities, DeviceControl, DeviceEvent, DeviceIo, VideoPacket,
+    coalesce_pending_touch,
 };
 use mv_touch::Contact;
 
@@ -22,9 +23,16 @@ const AGENT_JAR: &[u8] = include_bytes!("../assets/mirrovex-agent.jar");
 
 const MSG_VIDEO_CONFIG: u8 = 1;
 const MSG_VIDEO_DATA: u8 = 2;
+const MSG_AUDIO_CONFIG: u8 = 3;
+const MSG_AUDIO_DATA: u8 = 4;
+const MSG_CLIPBOARD: u8 = 5;
+const MSG_ACTIVE_APP: u8 = 6;
 
 const CMD_TOUCH_FRAME: u8 = 1;
 const CMD_KEY_EVENT: u8 = 2;
+const CMD_SET_SCREEN_POWER: u8 = 3;
+const CMD_SET_CLIPBOARD: u8 = 4;
+const CMD_SET_AUDIO: u8 = 5;
 
 const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
 static SOCKET_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -55,6 +63,7 @@ pub struct AndroidConfig {
     pub max_height: Option<u32>,
     pub include_wifi: bool,
     pub selected_serial: Option<String>,
+    pub enable_audio: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -454,6 +463,25 @@ fn encode_key_event(button: Button) -> [u8; 5] {
     [CMD_KEY_EVENT, code[0], code[1], code[2], code[3]]
 }
 
+fn encode_screen_power(on: bool) -> [u8; 2] {
+    [CMD_SET_SCREEN_POWER, u8::from(on)]
+}
+
+fn encode_set_audio(enable: bool) -> [u8; 2] {
+    [CMD_SET_AUDIO, u8::from(enable)]
+}
+
+fn encode_set_clipboard(text: &str, paste: bool) -> Vec<u8> {
+    let bytes = text.as_bytes();
+    let len = bytes.len().min(64 * 1024);
+    let mut out = Vec::with_capacity(1 + 4 + len + 1);
+    out.push(CMD_SET_CLIPBOARD);
+    out.extend_from_slice(&(len as u32).to_be_bytes());
+    out.extend_from_slice(&bytes[..len]);
+    out.push(u8::from(paste));
+    out
+}
+
 fn connect_with_retry(
     port: u16,
     child: &mut Child,
@@ -498,6 +526,7 @@ pub fn run(mut io: DeviceIo, cfg: AndroidConfig) {
         }
         while io.touches.try_recv().is_ok() {}
         while io.buttons.try_recv().is_ok() {}
+        while io.controls.try_recv().is_ok() {}
         std::thread::sleep(Duration::from_secs(2));
     }
 }
@@ -634,6 +663,8 @@ fn session_agent_inner(
     );
 
     let video_tx = io.video.clone();
+    let audio_tx = io.audio.clone();
+    let event_tx = io.events.clone();
     let (done_tx, mut done_rx) = tokio::sync::oneshot::channel::<()>();
     std::thread::Builder::new()
         .name("android-video".into())
@@ -697,6 +728,36 @@ fn session_agent_inner(
                             Err(std::sync::mpsc::TrySendError::Disconnected(_)) => break,
                         }
                     }
+                    MSG_AUDIO_CONFIG if payload.len() == 6 => {
+                        let sample_rate =
+                            u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                        let channels = u16::from_be_bytes([payload[4], payload[5]]);
+                        if let Some(tx) = audio_tx.as_ref() {
+                            let _ = tx.try_send(AudioPacket::Config {
+                                sample_rate,
+                                channels,
+                            });
+                        }
+                    }
+                    MSG_AUDIO_DATA => {
+                        if let Some(tx) = audio_tx.as_ref() {
+                            let _ = tx.try_send(AudioPacket::Pcm(payload));
+                        }
+                    }
+                    MSG_CLIPBOARD => {
+                        if let Ok(text) = String::from_utf8(payload)
+                            && !text.is_empty()
+                        {
+                            let _ = event_tx.send(DeviceEvent::Clipboard(text));
+                        }
+                    }
+                    MSG_ACTIVE_APP => {
+                        if let Ok(pkg) = String::from_utf8(payload)
+                            && !pkg.is_empty()
+                        {
+                            let _ = event_tx.send(DeviceEvent::ActiveApp(pkg));
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -704,12 +765,22 @@ fn session_agent_inner(
         })
         .map_err(|e| AgentError::Startup(format!("cannot spawn video reader: {e}")))?;
 
+    if cfg.enable_audio {
+        let bytes = encode_set_audio(true);
+        let _ = control_stream
+            .write_all(&bytes)
+            .and_then(|_| control_stream.flush());
+    }
+
     let _ = io.events.send(DeviceEvent::Ready {
         udid: serial.to_owned(),
         capabilities: DeviceCapabilities {
             multi_touch: true,
             manual_rotate: false,
             android_nav: true,
+            audio: true,
+            screen_power: true,
+            clipboard: true,
         },
     });
 
@@ -723,6 +794,18 @@ fn session_agent_inner(
                 biased;
                 _ = &mut done_rx => {
                     return Err(AgentError::Fatal("Android screen stream ended".into()));
+                }
+                ctrl = io.controls.recv() => {
+                    let Some(cmd) = ctrl else { return Ok(()) };
+                    let bytes: Vec<u8> = match cmd {
+                        DeviceControl::SetScreenPower(on) => encode_screen_power(on).to_vec(),
+                        DeviceControl::SetClipboard { text, paste } => encode_set_clipboard(&text, paste),
+                        DeviceControl::SetAudio(enable) => encode_set_audio(enable).to_vec(),
+                    };
+                    control_stream
+                        .write_all(&bytes)
+                        .and_then(|_| control_stream.flush())
+                        .map_err(|e| AgentError::Fatal(format!("android control write failed: {e}")))?;
                 }
                 btn = io.buttons.recv() => {
                     let Some(button) = btn else { return Ok(()) };
@@ -815,5 +898,22 @@ emulator-5554          device model:sdk
             "'hello%sworld'"
         );
         assert!(encode_adb_input_text("tiếng việt").is_err());
+    }
+
+    #[test]
+    fn encode_audio_screen_power_and_clipboard_packets() {
+        assert_eq!(encode_screen_power(false), [CMD_SET_SCREEN_POWER, 0]);
+        assert_eq!(encode_screen_power(true), [CMD_SET_SCREEN_POWER, 1]);
+        assert_eq!(encode_set_audio(true), [CMD_SET_AUDIO, 1]);
+
+        let pkt = encode_set_clipboard("Xin chào", true);
+        let utf8 = "Xin chào".as_bytes();
+        assert_eq!(pkt[0], CMD_SET_CLIPBOARD);
+        assert_eq!(
+            u32::from_be_bytes([pkt[1], pkt[2], pkt[3], pkt[4]]) as usize,
+            utf8.len()
+        );
+        assert_eq!(&pkt[5..5 + utf8.len()], utf8);
+        assert_eq!(pkt[5 + utf8.len()], 1);
     }
 }
