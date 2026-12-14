@@ -10,11 +10,13 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicU8, AtomicU64, Ordering},
         mpsc,
     },
     time::Duration,
 };
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 use idevice::{
     IdeviceService, RsdService,
@@ -130,10 +132,11 @@ async fn download_file(url: &str, dest: &Path) -> Result<Vec<u8>, String> {
         return Err(format!("ddi download failed: empty response for {url}"));
     }
 
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_name = dest
         .file_name()
-        .map(|n| format!("{}.tmp", n.to_string_lossy()))
-        .unwrap_or_else(|| "download.tmp".into());
+        .map(|n| format!("{}.{}.{seq}.tmp", n.to_string_lossy(), std::process::id()))
+        .unwrap_or_else(|| format!("download.{}.{seq}.tmp", std::process::id()));
     let tmp_path = dest.with_file_name(tmp_name);
     std::fs::write(&tmp_path, &resp.body).map_err(|e| {
         format!(

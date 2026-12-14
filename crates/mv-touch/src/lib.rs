@@ -229,3 +229,49 @@ impl TouchState {
         out
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn orientation_view_to_native_and_cycling() {
+        let p = ViewPoint::new(0.25, 0.75);
+        assert_eq!(Orientation::Portrait.view_to_native(p), (0.25, 0.75));
+        assert_eq!(Orientation::Ccw90.view_to_native(p), (0.25, 0.25));
+        assert_eq!(Orientation::Cw90.view_to_native(p), (0.75, 0.75));
+        assert_eq!(Orientation::Rot180.view_to_native(p), (0.75, 0.25));
+
+        assert_eq!(Orientation::from_degrees(-90), Orientation::Ccw90);
+        assert_eq!(Orientation::from_degrees(90), Orientation::Cw90);
+        assert_eq!(Orientation::from_degrees(180), Orientation::Rot180);
+        assert_eq!(Orientation::from_degrees(0), Orientation::Portrait);
+
+        assert_eq!(
+            Orientation::Portrait.next().next().next().next(),
+            Orientation::Portrait
+        );
+    }
+
+    #[test]
+    fn touch_state_down_move_and_release_lifecycle() {
+        let mut ts = TouchState::new();
+        let pos = Orientation::Portrait.view_to_device(ViewPoint::new(0.5, 0.5));
+        ts.set(0, pos).unwrap();
+        assert!(ts.is_urgent());
+        assert_eq!(ts.active_count(), 1);
+        let f1 = ts.frame();
+        assert_eq!(f1.len(), 1);
+        assert!(f1[0].touching);
+        assert!(!ts.is_urgent());
+
+        ts.release(0).unwrap();
+        assert!(ts.is_urgent());
+        assert_eq!(ts.active_count(), 0);
+        let f2 = ts.frame();
+        assert_eq!(f2.len(), 1);
+        assert!(!f2[0].touching);
+        let f3 = ts.frame();
+        assert!(f3.is_empty());
+    }
+}

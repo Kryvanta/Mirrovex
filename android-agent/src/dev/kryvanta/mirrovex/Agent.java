@@ -50,6 +50,7 @@ public final class Agent {
     private final int frameRate;
 
     private volatile boolean running = true;
+    private volatile LocalSocket activeControlSocket;
 
     private final Object videoWriteLock = new Object();
     private DataOutputStream videoOut;
@@ -177,6 +178,7 @@ public final class Agent {
             System.out.flush();
             try (LocalSocket videoSocket = server.accept();
                  LocalSocket controlSocket = server.accept()) {
+                activeControlSocket = controlSocket;
                 videoSocket.setSendBufferSize(512 * 1024);
                 videoOut = new DataOutputStream(new BufferedOutputStream(videoSocket.getOutputStream(), 65536));
                 DataInputStream controlIn = new DataInputStream(new BufferedInputStream(controlSocket.getInputStream()));
@@ -192,6 +194,7 @@ public final class Agent {
                 readControlLoop(controlIn);
             } finally {
                 running = false;
+                activeControlSocket = null;
                 cancelAllPointers();
                 stopCapture();
             }
@@ -507,15 +510,34 @@ public final class Agent {
         }
     }
 
+    private void abortSession() {
+        running = false;
+        LocalSocket ctrl = activeControlSocket;
+        if (ctrl != null) {
+            try {
+                ctrl.shutdownInput();
+            } catch (Throwable ignored) {
+            }
+            try {
+                ctrl.close();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
     private void encodeLoop(MediaCodec mc) {
         MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
         byte[] codecConfig = null;
         byte[] scratch = new byte[0];
+        boolean unexpectedExit = false;
         while (running && codec == mc) {
             int idx;
             try {
                 idx = mc.dequeueOutputBuffer(info, 100_000);
             } catch (Throwable t) {
+                if (running && codec == mc) {
+                    unexpectedExit = true;
+                }
                 break;
             }
             if (idx < 0) {
@@ -548,7 +570,7 @@ public final class Agent {
                     }
                 }
             } catch (IOException e) {
-                running = false;
+                unexpectedExit = true;
                 break;
             } finally {
                 try {
@@ -557,8 +579,14 @@ public final class Agent {
                 }
             }
             if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                if (running && codec == mc) {
+                    unexpectedExit = true;
+                }
                 break;
             }
+        }
+        if (unexpectedExit) {
+            abortSession();
         }
     }
 
@@ -582,7 +610,7 @@ public final class Agent {
                     startCapture(current);
                 } catch (Throwable t) {
                     System.err.println("mirrovex-agent restart capture failed: " + t);
-                    running = false;
+                    abortSession();
                     return;
                 }
             }

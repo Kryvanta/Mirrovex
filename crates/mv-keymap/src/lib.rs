@@ -986,3 +986,40 @@ pub fn short_label(key: &str) -> String {
         k => k.to_uppercase().chars().take(3).collect(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profile_roundtrip_and_tap_engine() {
+        let json = r#"{
+            "name": "Test Profile",
+            "toggle_key": "Backquote",
+            "controls": [
+                {"type": "tap", "key": "Space", "pos": [0.5, 0.5]},
+                {"type": "hold", "key": "MouseLeft", "pos": [0.8, 0.8]}
+            ]
+        }"#;
+        let profile = Profile::from_json(json).expect("valid profile");
+        assert_eq!(profile.name, "Test Profile");
+        assert_eq!(profile.controls.len(), 2);
+
+        let mut engine = Engine::new(profile);
+        let mut touches = TouchState::new();
+        let t0 = Instant::now();
+        assert!(engine.key("Space", true, t0, &mut touches));
+        engine.tick(t0, &mut touches);
+        assert_eq!(touches.active_count(), 1);
+
+        engine.tick(t0 + TAP_DURATION + Duration::from_millis(5), &mut touches);
+        assert_eq!(touches.active_count(), 0);
+    }
+
+    #[test]
+    fn short_label_formats_known_keys() {
+        assert_eq!(short_label("MouseLeft"), "LMB");
+        assert_eq!(short_label("Space"), "SPC");
+        assert_eq!(short_label("Backquote"), "`");
+    }
+}

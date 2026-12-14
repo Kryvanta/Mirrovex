@@ -71,6 +71,8 @@ pub struct DeviceIo {
     /// Hardware or navigation buttons to press.
     pub buttons: mpsc::UnboundedReceiver<Button>,
     pub events: std::sync::mpsc::Sender<DeviceEvent>,
+    /// Set by the app before restarting or shutting down so stale backends stop immediately.
+    pub cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// A hardware or system navigation button on the phone.
@@ -227,12 +229,15 @@ pub async fn run(mut io: DeviceIo) {
         let _ = ev.send(e);
     };
     loop {
+        if io.cancelled.load(std::sync::atomic::Ordering::Relaxed) || io.touches.is_closed() {
+            return;
+        }
         match session(&mut io, &send).await {
             Ok(reason) if reason == APP_CLOSED => return,
             Ok(reason) => send(DeviceEvent::Disconnected(reason)),
             Err(e) => send(DeviceEvent::Error(e)),
         }
-        if io.touches.is_closed() {
+        if io.cancelled.load(std::sync::atomic::Ordering::Relaxed) || io.touches.is_closed() {
             return;
         }
         // Drop touches queued while we were down: replaying them later would be wrong.

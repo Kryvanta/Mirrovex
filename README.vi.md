@@ -18,7 +18,7 @@
 
 - Mirror 60 fps với hardware decode HEVC (iPhone) và H.264 (Android).
 - Game mode với mouse look, `WASD` joystick, multi-touch và JSON key mapping profiles.
-- Chụp PNG, quay MP4, kéo thả cài APK / gửi file và Kryvanta Link USB port forwarding.
+- Chụp PNG, quay MP4 và kéo thả cài APK / gửi file.
 
 ## Yêu cầu
 

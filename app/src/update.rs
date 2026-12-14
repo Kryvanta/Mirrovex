@@ -150,3 +150,26 @@ pub fn check_latest(ctx: egui::Context) -> mpsc::Receiver<UpdateState> {
     }
     rx
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn version_comparison_and_url_validation() {
+        assert!(is_newer("v1.2.0", "1.1.9"));
+        assert!(is_newer("V2.0.0", "1.9.9"));
+        assert!(!is_newer("v1.0.0", "1.0.0"));
+        assert!(!is_newer("v0.9.0", "1.0.0"));
+
+        let good = eval_tag(
+            "v1.5.0",
+            "https://github.com/Kryvanta/Mirrovex/releases/tag/v1.5.0".into(),
+            "1.4.0",
+        );
+        assert!(matches!(good, UpdateState::Available { version, .. } if version == "1.5.0"));
+
+        let bad_url = eval_tag("v1.5.0", "https://evil.example/mirrovex".into(), "1.4.0");
+        assert!(matches!(bad_url, UpdateState::Error(_)));
+    }
+}

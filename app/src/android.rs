@@ -19,7 +19,6 @@ use mv_device::{
 use mv_touch::Contact;
 
 const AGENT_JAR: &[u8] = include_bytes!("../assets/mirrovex-agent.jar");
-const AGENT_REMOTE_PATH: &str = "/data/local/tmp/mirrovex-agent.jar";
 
 const MSG_VIDEO_CONFIG: u8 = 1;
 const MSG_VIDEO_DATA: u8 = 2;
@@ -29,6 +28,19 @@ const CMD_KEY_EVENT: u8 = 2;
 
 const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
 static SOCKET_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+fn agent_remote_path(jar: &[u8]) -> String {
+    format!("/data/local/tmp/mirrovex-agent-{:016x}.jar", fnv1a_64(jar))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AndroidDevice {
@@ -43,7 +55,6 @@ pub struct AndroidConfig {
     pub max_height: Option<u32>,
     pub include_wifi: bool,
     pub selected_serial: Option<String>,
-    pub use_root: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -180,45 +191,6 @@ fn parse_devices(list: &str) -> Vec<AndroidDevice> {
         .collect()
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum KryvantaService {
-    Olyvexis,
-    Virexon,
-    Lunixis,
-    LunixisCode,
-}
-
-impl KryvantaService {
-    pub const ALL: [KryvantaService; 4] = [
-        KryvantaService::Olyvexis,
-        KryvantaService::Virexon,
-        KryvantaService::Lunixis,
-        KryvantaService::LunixisCode,
-    ];
-
-    pub const fn port(self) -> u16 {
-        match self {
-            KryvantaService::Olyvexis => 8765,
-            KryvantaService::Virexon => 8767,
-            KryvantaService::Lunixis => 8768,
-            KryvantaService::LunixisCode => 8080,
-        }
-    }
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            KryvantaService::Olyvexis => "Olyvexis",
-            KryvantaService::Virexon => "Virexon VM",
-            KryvantaService::Lunixis => "Lunixis Hub",
-            KryvantaService::LunixisCode => "Lunixis VS Code",
-        }
-    }
-
-    pub fn url(self) -> String {
-        format!("http://127.0.0.1:{}", self.port())
-    }
-}
-
 fn resolve_adb_target(serial: Option<&str>) -> Result<String, String> {
     match serial.filter(|s| !s.trim().is_empty()) {
         Some(s) => Ok(s.to_owned()),
@@ -232,18 +204,6 @@ fn resolve_adb_target(serial: Option<&str>) -> Result<String, String> {
                 .ok_or_else(|| "no Android device found via adb".to_owned())
         }
     }
-}
-
-/// Forwards local TCP port for a [KryvantaService] to the attached Android phone via `adb forward`.
-pub fn forward_kryvanta_service(
-    serial: Option<&str>,
-    service: KryvantaService,
-) -> Result<(KryvantaService, String), String> {
-    let target = resolve_adb_target(serial)?;
-    let port = service.port();
-    let spec = format!("tcp:{port}");
-    output(&["-s", &target, "forward", &spec, &spec])?;
-    Ok((service, service.url()))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -320,86 +280,15 @@ pub fn send_text(serial: Option<&str>, text: &str) -> Result<usize, String> {
     Ok(count)
 }
 
-fn parse_listening_ports(proc_net_tcp: &str) -> Vec<u16> {
-    let mut ports = Vec::new();
-    for line in proc_net_tcp.lines() {
-        let mut cols = line.split_whitespace();
-        let Some(_sl) = cols.next() else { continue };
-        let Some(local_addr) = cols.next() else {
-            continue;
-        };
-        let Some(_rem_addr) = cols.next() else {
-            continue;
-        };
-        let Some(state) = cols.next() else { continue };
-        if !state.eq_ignore_ascii_case("0A") {
-            continue;
-        }
-        let Some((_, port_hex)) = local_addr.rsplit_once(':') else {
-            continue;
-        };
-        if let Ok(port) = u16::from_str_radix(port_hex, 16)
-            && port > 0
-            && !ports.contains(&port)
-        {
-            ports.push(port);
-        }
-    }
-    ports
-}
-
-/// Probes `/proc/net/tcp` and `/proc/net/tcp6` on the phone to detect active Kryvanta services.
-pub fn probe_kryvanta_services(serial: Option<&str>) -> Result<Vec<KryvantaService>, String> {
-    let target = resolve_adb_target(serial)?;
-    let raw = output(&[
-        "-s",
-        &target,
-        "shell",
-        "cat /proc/net/tcp /proc/net/tcp6 2>/dev/null",
-    ])?;
-    let listening = parse_listening_ports(&raw);
-    let active = KryvantaService::ALL
-        .into_iter()
-        .filter(|svc| listening.contains(&svc.port()))
-        .collect();
-    Ok(active)
-}
-
-fn is_uid_zero_output(out: &str) -> bool {
-    out.contains("uid=0")
-}
-
-/// Checks whether the connected device exposes `su` root shell (`uid=0`) for this ADB session.
-fn probe_root(serial: &str) -> bool {
-    output(&["-s", serial, "shell", "su", "-c", "id"])
-        .map(|s| is_uid_zero_output(&s))
-        .unwrap_or(false)
-}
-
-/// Enables ADB over TCP/IP on [port], preferring `su` setprop/adbd restart when Root is enabled
-/// and falling back to standard `adb tcpip <port>` otherwise.
-pub fn enable_wifi_adb(serial: &str, port: u16, use_root: bool) -> Result<String, String> {
-    if use_root && probe_root(serial) {
-        let su_cmd =
-            format!("su -c 'setprop service.adb.tcp.port {port} && stop adbd && start adbd'");
-        if output(&["-s", serial, "shell", &su_cmd]).is_ok() {
-            return Ok(format!("ADB TCP enabled on port {port} via Root"));
-        }
-    }
-    let port_str = port.to_string();
-    output(&["-s", serial, "tcpip", &port_str])?;
-    Ok(format!("ADB TCP enabled on port {port}"))
-}
-
-fn build_agent_command(socket_name: &str, max_size: u32, bitrate: u32, use_root: bool) -> String {
-    let base = format!(
-        "CLASSPATH={AGENT_REMOTE_PATH} app_process / dev.kryvanta.mirrovex.Agent {socket_name} {max_size} {bitrate} 60"
-    );
-    if use_root {
-        format!("su -c '{base}'")
-    } else {
-        base
-    }
+fn build_agent_command(
+    remote_path: &str,
+    socket_name: &str,
+    max_size: u32,
+    bitrate: u32,
+) -> String {
+    format!(
+        "CLASSPATH={remote_path} app_process / dev.kryvanta.mirrovex.Agent {socket_name} {max_size} {bitrate} 60"
+    )
 }
 
 pub fn list_devices(include_wifi: bool) -> Result<Vec<AndroidDevice>, String> {
@@ -460,15 +349,24 @@ fn bitrate_for_max_height(max_height: Option<u32>) -> u32 {
     }
 }
 
-fn ensure_agent_pushed(serial: &str) -> Result<(), String> {
+fn ensure_agent_pushed(serial: &str) -> Result<String, String> {
+    let remote_path = agent_remote_path(AGENT_JAR);
     let expected = AGENT_JAR.len().to_string();
-    if let Ok(wc) = output(&["-s", serial, "shell", "wc", "-c", AGENT_REMOTE_PATH])
+    if let Ok(wc) = output(&["-s", serial, "shell", "wc", "-c", &remote_path])
         && wc.split_whitespace().next() == Some(expected.as_str())
     {
-        return Ok(());
+        return Ok(remote_path);
     }
 
-    let tmp_path = std::env::temp_dir().join(format!("mirrovex-agent-{}.jar", std::process::id()));
+    let _ = output(&[
+        "-s",
+        serial,
+        "shell",
+        "rm -f /data/local/tmp/mirrovex-agent*.jar",
+    ]);
+    let seq = SOCKET_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path =
+        std::env::temp_dir().join(format!("mirrovex-agent-{}-{seq}.jar", std::process::id()));
     struct TempGuard(PathBuf);
     impl Drop for TempGuard {
         fn drop(&mut self) {
@@ -479,8 +377,8 @@ fn ensure_agent_pushed(serial: &str) -> Result<(), String> {
         .map_err(|e| format!("cannot write temporary agent jar: {e}"))?;
     let _guard = TempGuard(tmp_path.clone());
     let tmp_str = tmp_path.to_string_lossy();
-    output(&["-s", serial, "push", &tmp_str, AGENT_REMOTE_PATH])?;
-    Ok(())
+    output(&["-s", serial, "push", &tmp_str, &remote_path])?;
+    Ok(remote_path)
 }
 
 struct ForwardGuard {
@@ -583,13 +481,19 @@ fn connect_with_retry(
 
 pub fn run(mut io: DeviceIo, cfg: AndroidConfig) {
     loop {
+        if io.cancelled.load(Ordering::Relaxed) || io.touches.is_closed() {
+            return;
+        }
         match session(&mut io, &cfg) {
             Ok(()) => return,
             Err(e) => {
+                if io.cancelled.load(Ordering::Relaxed) || io.touches.is_closed() {
+                    return;
+                }
                 let _ = io.events.send(DeviceEvent::Error(e));
             }
         }
-        if io.touches.is_closed() {
+        if io.cancelled.load(Ordering::Relaxed) || io.touches.is_closed() {
             return;
         }
         while io.touches.try_recv().is_ok() {}
@@ -607,7 +511,7 @@ fn session(io: &mut DeviceIo, cfg: &AndroidConfig) -> Result<(), String> {
         "starting Android screen stream...".into(),
     ));
 
-    match session_agent(io, &serial, cfg) {
+    match session_agent_inner(io, &serial, cfg) {
         Ok(res) => Ok(res),
         Err(AgentError::Fatal(msg)) => Err(msg),
         Err(AgentError::Startup(reason)) => Err(format!("Android Engine 2.0 failed: {reason}")),
@@ -619,28 +523,12 @@ enum AgentError {
     Fatal(String),
 }
 
-fn session_agent(io: &mut DeviceIo, serial: &str, cfg: &AndroidConfig) -> Result<(), AgentError> {
-    if cfg.use_root && probe_root(serial) {
-        match session_agent_inner(io, serial, cfg, true) {
-            Ok(res) => return Ok(res),
-            Err(AgentError::Fatal(msg)) => return Err(AgentError::Fatal(msg)),
-            Err(AgentError::Startup(reason)) => {
-                log::warn!(
-                    "Root android-agent startup failed ({reason}); falling back to non-root shell agent"
-                );
-            }
-        }
-    }
-    session_agent_inner(io, serial, cfg, false)
-}
-
 fn session_agent_inner(
     io: &mut DeviceIo,
     serial: &str,
     cfg: &AndroidConfig,
-    use_root: bool,
 ) -> Result<(), AgentError> {
-    ensure_agent_pushed(serial).map_err(AgentError::Startup)?;
+    let remote_path = ensure_agent_pushed(serial).map_err(AgentError::Startup)?;
     let port = pick_unused_port().map_err(AgentError::Startup)?;
     let seq = SOCKET_SEQ.fetch_add(1, Ordering::Relaxed);
     let socket_name = format!("mirrovex_{}_{}", std::process::id(), seq);
@@ -654,7 +542,7 @@ fn session_agent_inner(
 
     let max_size = cfg.max_height.unwrap_or(0);
     let bitrate = bitrate_for_max_height(cfg.max_height);
-    let agent_cmd = build_agent_command(&socket_name, max_size, bitrate, use_root);
+    let agent_cmd = build_agent_command(&remote_path, &socket_name, max_size, bitrate);
     let mut child = ChildGuard(
         adb()
             .args(["-s", serial, "shell", &agent_cmd])
@@ -693,8 +581,8 @@ fn session_agent_inner(
             .ok();
     }
 
-    let deadline = Instant::now() + Duration::from_secs(4);
-    while Instant::now() < deadline {
+    let startup_deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < startup_deadline {
         if ready_rx.recv_timeout(Duration::from_millis(50)).is_ok() {
             break;
         }
@@ -705,11 +593,12 @@ fn session_agent_inner(
         }
     }
 
+    let connect_deadline = Instant::now() + Duration::from_secs(4);
     let (mut video_stream, mut control_stream, initial_cfg) = loop {
-        let mut video_stream =
-            connect_with_retry(port, &mut child.0, deadline).map_err(AgentError::Startup)?;
-        let control_stream =
-            connect_with_retry(port, &mut child.0, deadline).map_err(AgentError::Startup)?;
+        let mut video_stream = connect_with_retry(port, &mut child.0, connect_deadline)
+            .map_err(AgentError::Startup)?;
+        let control_stream = connect_with_retry(port, &mut child.0, connect_deadline)
+            .map_err(AgentError::Startup)?;
         let _ = video_stream.set_read_timeout(Some(Duration::from_secs(4)));
         match read_agent_packet(&mut video_stream) {
             Ok((first_kind, first_payload)) => {
@@ -724,7 +613,8 @@ fn session_agent_inner(
                 break (video_stream, control_stream, cfg);
             }
             Err(e)
-                if e.kind() == std::io::ErrorKind::UnexpectedEof && Instant::now() < deadline =>
+                if e.kind() == std::io::ErrorKind::UnexpectedEof
+                    && Instant::now() < connect_deadline =>
             {
                 std::thread::sleep(Duration::from_millis(50));
                 continue;
@@ -749,6 +639,8 @@ fn session_agent_inner(
         .name("android-video".into())
         .spawn(move || {
             let mut last_cfg = Some(initial_cfg);
+            let mut awaiting_keyframe = false;
+            let mut cached_params: Vec<u8> = Vec::new();
             while let Ok((kind, payload)) = read_agent_packet(&mut video_stream) {
                 match kind {
                     MSG_VIDEO_CONFIG => {
@@ -764,12 +656,47 @@ fn session_agent_inner(
                                 next_cfg.rotation
                             );
                             last_cfg = Some(next_cfg);
+                            awaiting_keyframe = false;
+                            cached_params.clear();
                             if video_tx.send(VideoPacket::Reset).is_err() {
                                 break;
                             }
                         }
                     }
-                    MSG_VIDEO_DATA if video_tx.send(VideoPacket::Data(payload)).is_err() => break,
+                    MSG_VIDEO_DATA => {
+                        let is_params =
+                            crate::recorder::has_param_sets(crate::decoder::Codec::H264, &payload);
+                        let is_key =
+                            crate::recorder::has_keyframe(crate::decoder::Codec::H264, &payload);
+                        if is_params && !is_key {
+                            cached_params = payload.clone();
+                        }
+                        if awaiting_keyframe {
+                            if !is_key {
+                                continue;
+                            }
+                            awaiting_keyframe = false;
+                        }
+                        let packet = if is_key && !is_params && !cached_params.is_empty() {
+                            let mut combined =
+                                Vec::with_capacity(cached_params.len() + payload.len());
+                            combined.extend_from_slice(&cached_params);
+                            combined.extend_from_slice(&payload);
+                            combined
+                        } else {
+                            payload
+                        };
+                        match video_tx.try_send(VideoPacket::Data(packet)) {
+                            Ok(()) => {}
+                            Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                                log::warn!(
+                                    "android decoder behind; dropping frames until next keyframe"
+                                );
+                                awaiting_keyframe = true;
+                            }
+                            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => break,
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -823,4 +750,70 @@ fn session_agent_inner(
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_and_select_prefers_usb_over_wifi() {
+        let raw = "\
+List of devices attached
+192.168.1.20:5555      device product:kalama model:SM_F731B
+R5CW70YRZKZ            device usb:1-1 model:SM_F731B
+emulator-5554          device model:sdk
+";
+        let devs = parse_devices(raw);
+        assert_eq!(devs.len(), 2);
+        let cfg = AndroidConfig {
+            include_wifi: true,
+            ..Default::default()
+        };
+        assert_eq!(select_device(raw, &cfg).unwrap(), "R5CW70YRZKZ");
+    }
+
+    #[test]
+    fn encode_touch_and_key_packets() {
+        let key_pkt = encode_key_event(Button::Back);
+        assert_eq!(key_pkt, [CMD_KEY_EVENT, 0, 0, 0, 4]);
+
+        let c = Contact {
+            identity: 1,
+            touching: true,
+            pos: mv_touch::DevicePoint { x: 1000, y: 2000 },
+        };
+        let pkt = encode_touch_frame(&[c]);
+        assert_eq!(pkt.len(), 8);
+        assert_eq!(pkt[0], CMD_TOUCH_FRAME);
+        assert_eq!(pkt[1], 1);
+        assert_eq!(pkt[2], 1);
+        assert_eq!(pkt[3], 1);
+    }
+
+    #[test]
+    fn agent_remote_path_changes_when_bytes_change() {
+        let p1 = agent_remote_path(b"agent-v1");
+        let p2 = agent_remote_path(b"agent-v2");
+        assert_ne!(p1, p2);
+        assert!(p1.starts_with("/data/local/tmp/mirrovex-agent-"));
+        assert!(p1.ends_with(".jar"));
+    }
+
+    #[test]
+    fn dropped_path_classification_and_adb_text() {
+        assert_eq!(
+            classify_dropped_path(Path::new("/tmp/app.APK")),
+            DroppedAction::ApkInstall
+        );
+        assert_eq!(
+            classify_dropped_path(Path::new("/tmp/photo.png")),
+            DroppedAction::FilePush
+        );
+        assert_eq!(
+            encode_adb_input_text("hello world").unwrap(),
+            "'hello%sworld'"
+        );
+        assert!(encode_adb_input_text("tiếng việt").is_err());
+    }
 }

@@ -50,7 +50,7 @@ fn mono_font() -> Option<Vec<u8>> {
     }
 }
 
-// Pure Dark tokens shared with Lunixis, Olyvexis, Trilith, Virexon, and iDesk.
+// Pure Dark tokens shared with Lunixis, Olyvexis, and iDesk.
 pub const PAGE: egui::Color32 = egui::Color32::from_rgb(0x00, 0x00, 0x00);
 const CARD: egui::Color32 = egui::Color32::from_rgb(0x10, 0x10, 0x10);
 pub const RAISED: egui::Color32 = egui::Color32::from_rgb(0x21, 0x21, 0x21);
@@ -159,7 +159,7 @@ fn main() -> eframe::Result<()> {
                 eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png"))
                     .expect("bundled icon is a valid PNG"),
             ),
-        vsync: false,
+        vsync: true,
         ..Default::default()
     };
     eframe::run_native(

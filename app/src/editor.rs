@@ -89,9 +89,30 @@ pub fn profiles_dir() -> PathBuf {
     mv_device::app_data_dir("profiles")
 }
 
+fn fold_vietnamese(c: char) -> char {
+    match c {
+        'à' | 'á' | 'ạ' | 'ả' | 'ã' | 'â' | 'ầ' | 'ấ' | 'ậ' | 'ẩ' | 'ẫ' | 'ă' | 'ằ' | 'ắ' | 'ặ'
+        | 'ẳ' | 'ẵ' | 'À' | 'Á' | 'Ạ' | 'Ả' | 'Ã' | 'Â' | 'Ầ' | 'Ấ' | 'Ậ' | 'Ẩ' | 'Ẫ' | 'Ă'
+        | 'Ằ' | 'Ắ' | 'Ặ' | 'Ẳ' | 'Ẵ' => 'a',
+        'è' | 'é' | 'ẹ' | 'ẻ' | 'ẽ' | 'ê' | 'ề' | 'ế' | 'ệ' | 'ể' | 'ễ' | 'È' | 'É' | 'Ẹ' | 'Ẻ'
+        | 'Ẽ' | 'Ê' | 'Ề' | 'Ế' | 'Ệ' | 'Ể' | 'Ễ' => 'e',
+        'ì' | 'í' | 'ị' | 'ỉ' | 'ĩ' | 'Ì' | 'Í' | 'Ị' | 'Ỉ' | 'Ĩ' => 'i',
+        'ò' | 'ó' | 'ọ' | 'ỏ' | 'õ' | 'ô' | 'ồ' | 'ố' | 'ộ' | 'ổ' | 'ỗ' | 'ơ' | 'ờ' | 'ớ' | 'ợ'
+        | 'ở' | 'ỡ' | 'Ò' | 'Ó' | 'Ọ' | 'Ỏ' | 'Õ' | 'Ô' | 'Ồ' | 'Ố' | 'Ộ' | 'Ổ' | 'Ỗ' | 'Ơ'
+        | 'Ờ' | 'Ớ' | 'Ợ' | 'Ở' | 'Ỡ' => 'o',
+        'ù' | 'ú' | 'ụ' | 'ủ' | 'ũ' | 'ư' | 'ừ' | 'ứ' | 'ự' | 'ử' | 'ữ' | 'Ù' | 'Ú' | 'Ụ' | 'Ủ'
+        | 'Ũ' | 'Ư' | 'Ừ' | 'Ứ' | 'Ự' | 'Ử' | 'Ữ' => 'u',
+        'ỳ' | 'ý' | 'ỵ' | 'ỷ' | 'ỹ' | 'Ỳ' | 'Ý' | 'Ỵ' | 'Ỷ' | 'Ỹ' => 'y',
+        'đ' | 'Đ' => 'd',
+        other => other,
+    }
+}
+
 fn slug(name: &str) -> String {
+    let has_non_ascii = !name.is_ascii();
     let s: String = name
         .chars()
+        .map(fold_vietnamese)
         .map(|c| {
             if c.is_ascii_alphanumeric() {
                 c.to_ascii_lowercase()
@@ -100,12 +121,26 @@ fn slug(name: &str) -> String {
             }
         })
         .collect();
-    let s = s
+    let base = s
         .split('-')
         .filter(|p| !p.is_empty())
         .collect::<Vec<_>>()
         .join("-");
-    if s.is_empty() { "profile".into() } else { s }
+    let base = if base.is_empty() {
+        "profile".to_string()
+    } else {
+        base
+    };
+    if has_non_ascii {
+        let mut h: u32 = 0x811c_9dc5;
+        for b in name.as_bytes() {
+            h ^= u32::from(*b);
+            h = h.wrapping_mul(0x0100_0193);
+        }
+        format!("{base}-{:04x}", h & 0xFFFF)
+    } else {
+        base
+    }
 }
 
 /// Write the profile as pretty JSON; returns the path.
@@ -596,6 +631,29 @@ impl Editor {
                     } else {
                         mv_keymap::short_label(key)
                     };
+                    if let Control::Macro { steps, .. } = c
+                        && steps.len() > 1
+                    {
+                        let step_stroke = Stroke::new(
+                            if selected { 2.0_f32 } else { 1.2_f32 },
+                            fg.gamma_multiply(0.8),
+                        );
+                        let mut prev = at;
+                        for (idx, step) in steps.iter().enumerate().skip(1) {
+                            let pt = Pos2::new(
+                                rect.min.x + step.pos[0] * rect.width(),
+                                rect.min.y + step.pos[1] * rect.height(),
+                            );
+                            painter.line_segment([prev, pt], step_stroke);
+                            let badge = format!("{}", idx + 1);
+                            let sg = painter.layout_no_wrap(badge, FontId::monospace(10.0), fg);
+                            let sr = (sg.size().x / 2.0 + 5.0).max(10.0);
+                            painter.circle_filled(pt, sr, bg);
+                            painter.circle_stroke(pt, sr, step_stroke);
+                            painter.galley(pt - sg.size() / 2.0, sg, fg);
+                            prev = pt;
+                        }
+                    }
                     let g = painter.layout_no_wrap(text, FontId::monospace(12.0), fg);
                     let r = (g.size().x / 2.0 + 7.0).max(14.0);
                     painter.circle_filled(at, r, bg);
@@ -1092,5 +1150,20 @@ impl Slot {
         match self {
             Slot::Button(i) | Slot::Joy(i, _) | Slot::JoyWalk(i) | Slot::CamAds(i) => Some(i),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vietnamese_slug_folds_diacritics_without_collision() {
+        assert_eq!(slug("Free Fire Pro"), "free-fire-pro");
+        let s1 = slug("Bắn Súng");
+        let s2 = slug("Bàn Sưng");
+        assert!(s1.starts_with("ban-sung-"));
+        assert!(s2.starts_with("ban-sung-"));
+        assert_ne!(s1, s2);
     }
 }

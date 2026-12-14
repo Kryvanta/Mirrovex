@@ -3,7 +3,11 @@
 
 use std::{
     path::PathBuf,
-    sync::{Arc, Mutex, atomic::Ordering, mpsc},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -182,8 +186,6 @@ struct Settings {
     pub android_wifi: bool,
     #[serde(default)]
     pub android_serial: Option<String>,
-    #[serde(default)]
-    pub android_use_root: bool,
     pub language: Language,
     pub overlay: bool,
     #[serde(default = "default_overlay_opacity")]
@@ -220,7 +222,6 @@ impl Default for Settings {
             device: DeviceKind::Iphone,
             android_wifi: false,
             android_serial: None,
-            android_use_root: false,
             language: Language::English,
             overlay: true,
             overlay_opacity: default_overlay_opacity(),
@@ -245,9 +246,6 @@ impl Settings {
             self.hw_decode = false;
             self.quality = Quality::Fast;
         }
-        if self.version < 4 {
-            self.language = Language::Vietnamese;
-        }
         self.version = SETTINGS_VERSION;
         self
     }
@@ -255,9 +253,6 @@ impl Settings {
 
 enum BgEvent {
     AndroidDevices(Vec<android::AndroidDevice>),
-    WifiAdb(Result<String, String>),
-    KryvantaLink(Result<(android::KryvantaService, String), String>),
-    KryvantaProbe(Result<Vec<android::KryvantaService>, String>),
     CaptureNotice(bool, String),
 }
 
@@ -271,6 +266,7 @@ pub struct MirrovexApp {
     events: Option<mpsc::Receiver<DeviceEvent>>,
     touch_tx: Option<tmpsc::UnboundedSender<Vec<Contact>>>,
     button_tx: Option<tmpsc::UnboundedSender<Button>>,
+    backend_cancelled: Option<Arc<AtomicBool>>,
     frames: Option<decoder::SharedFrame>,
     decode_ms: Option<decoder::SharedLatencyMs>,
     _decoder: Option<decoder::Decoder>,
@@ -279,7 +275,6 @@ pub struct MirrovexApp {
     device_running: DeviceKind,
     android_wifi_running: bool,
     android_serial_running: Option<String>,
-    android_use_root_running: bool,
 
     // device state
     ready: bool,
@@ -316,9 +311,6 @@ pub struct MirrovexApp {
     show_log: bool,
     saved_profiles: Vec<(String, String)>,
     android_devices: Vec<android::AndroidDevice>,
-    active_kryvanta_services: Vec<android::KryvantaService>,
-    probing_kryvanta: bool,
-    link_status: Option<(bool, String)>,
     diag_copied: bool,
     update_state: UpdateState,
     update_rx: Option<mpsc::Receiver<UpdateState>>,
@@ -412,12 +404,12 @@ impl MirrovexApp {
             device_running: settings.device,
             android_wifi_running: settings.android_wifi,
             android_serial_running: settings.android_serial.clone(),
-            android_use_root_running: settings.android_use_root,
             settings,
             fatal: None,
             events: None,
             touch_tx: None,
             button_tx: None,
+            backend_cancelled: None,
             frames: None,
             decode_ms: None,
             _decoder: None,
@@ -449,9 +441,6 @@ impl MirrovexApp {
             show_log: false,
             saved_profiles,
             android_devices: Vec::new(),
-            active_kryvanta_services: Vec::new(),
-            probing_kryvanta: false,
-            link_status: None,
             diag_copied: false,
             update_state: UpdateState::Idle,
             update_rx: None,
@@ -471,7 +460,9 @@ impl MirrovexApp {
             app.update_check_was_auto = true;
             app.update_rx = Some(update::check_latest(cc.egui_ctx.clone()));
         }
-        app.refresh_android_devices(&cc.egui_ctx);
+        if app.settings.device == DeviceKind::Android {
+            app.refresh_android_devices(&cc.egui_ctx);
+        }
         app.start_backend(&cc.egui_ctx);
         app
     }
@@ -517,12 +508,40 @@ impl MirrovexApp {
             DeviceKind::Iphone => decoder::Codec::Hevc,
             DeviceKind::Android => decoder::Codec::H264,
         };
+        let auto_stop_tx = self.bg_tx.clone();
+        let auto_stop_lang = self.settings.language;
+        let on_record_auto_stop: Arc<dyn Fn(anyhow::Result<PathBuf>) + Send + Sync> =
+            Arc::new(move |res| {
+                let notice = match res {
+                    Ok(path) => (
+                        true,
+                        format!(
+                            "{}: {}",
+                            tr(
+                                auto_stop_lang,
+                                "Saved video (orientation changed)",
+                                "Đã lưu video (đổi hướng màn hình)"
+                            ),
+                            path.file_name().unwrap_or_default().to_string_lossy()
+                        ),
+                    ),
+                    Err(e) => (
+                        false,
+                        format!(
+                            "{}: {e}",
+                            tr(auto_stop_lang, "Recording stopped", "Đã dừng quay")
+                        ),
+                    ),
+                };
+                let _ = auto_stop_tx.send(BgEvent::CaptureNotice(notice.0, notice.1));
+            });
         match decoder::spawn(
             video_rx,
             self.settings.quality.max_height(),
             codec,
             self.settings.hw_decode,
             self.recorder.clone(),
+            on_record_auto_stop,
             ctx.clone(),
         ) {
             Ok((d, frames, latency_ms)) => {
@@ -547,18 +566,18 @@ impl MirrovexApp {
         self.device_running = self.settings.device;
         self.android_wifi_running = self.settings.android_wifi;
         self.android_serial_running = self.settings.android_serial.clone();
-        self.android_use_root_running = self.settings.android_use_root;
         let android_cfg = android::AndroidConfig {
             max_height: self.settings.quality.max_height(),
             include_wifi: self.settings.android_wifi,
             selected_serial: self.settings.android_serial.clone(),
-            use_root: self.settings.android_use_root,
         };
+        let cancelled = Arc::new(AtomicBool::new(false));
         let io = DeviceIo {
             video: video_tx,
             touches: touch_rx,
             buttons: button_rx,
             events: event_tx,
+            cancelled: cancelled.clone(),
         };
         let repaint = ctx.clone();
         if let Err(e) = thread::Builder::new().name("device".into()).spawn(move || {
@@ -583,6 +602,7 @@ impl MirrovexApp {
             self.fatal = Some(format!("cannot start device thread: {e}"));
             return;
         }
+        self.backend_cancelled = Some(cancelled);
         self.events = Some(event_rx);
         self.touch_tx = Some(touch_tx);
         self.button_tx = Some(button_tx);
@@ -592,6 +612,9 @@ impl MirrovexApp {
         self.stop_recording(Some(ctx));
         self.set_game_mode(ctx, false);
         self.lift_all();
+        if let Some(flag) = self.backend_cancelled.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
         self.events = None;
         self.touch_tx = None;
         self.button_tx = None;
@@ -747,7 +770,11 @@ impl MirrovexApp {
         };
         let path =
             recorder::default_capture_dir().join(recorder::capture_filename("Mirrovex", "mp4"));
-        match Recorder::start(path, codec) {
+        let rec_orientation = match self.device_running {
+            DeviceKind::Iphone => self.orientation,
+            DeviceKind::Android => Orientation::Portrait,
+        };
+        match Recorder::start(path, codec, rec_orientation) {
             Ok(rec) => {
                 *self.recorder.lock().unwrap_or_else(|e| e.into_inner()) = Some(rec);
                 self.recording_started = Some(Instant::now());
@@ -963,7 +990,13 @@ impl MirrovexApp {
         let toggle = self.engine.toggle_key();
         let (f1, game, r, h) = ctx.input(|i| {
             let game = i.events.iter().any(|e| matches!(e, Event::Key { key, pressed: true, repeat: false, physical_key, .. } if key_name(physical_key.unwrap_or(*key)) == toggle));
-            (i.key_pressed(Key::F1), game, i.key_pressed(Key::R), i.key_pressed(Key::H))
+            let bare = !i.modifiers.any();
+            (
+                i.key_pressed(Key::F1),
+                game,
+                bare && i.key_pressed(Key::R),
+                bare && i.key_pressed(Key::H),
+            )
         });
         if f1 {
             self.settings.overlay = !self.settings.overlay;
@@ -1241,7 +1274,10 @@ impl MirrovexApp {
             .collapsible(false)
             .default_width(340.0)
             .show(ctx, |ui| {
-                egui::ComboBox::from_label("Language / Ngôn ngữ")
+                egui::ScrollArea::vertical()
+                    .max_height(460.0)
+                    .show(ui, |ui| {
+                        egui::ComboBox::from_label("Language / Ngôn ngữ")
                     .selected_text(match self.settings.language {
                         Language::English => "English",
                         Language::Vietnamese => "Tiếng Việt",
@@ -1265,6 +1301,7 @@ impl MirrovexApp {
                     }
                 }
                 ui.heading(tr(lang, "Device", "Thiết bị"));
+                let prev_device = self.settings.device;
                 egui::ComboBox::from_label(tr(lang, "Platform", "Nền tảng"))
                     .selected_text(match self.settings.device {
                         DeviceKind::Iphone => "iPhone",
@@ -1282,6 +1319,9 @@ impl MirrovexApp {
                             "Android",
                         );
                     });
+                if self.settings.device == DeviceKind::Android && prev_device != DeviceKind::Android {
+                    self.refresh_android_devices(ctx);
+                }
                 if self.settings.device == DeviceKind::Android {
                     let wifi_before = self.settings.android_wifi;
                     ui.checkbox(
@@ -1291,14 +1331,6 @@ impl MirrovexApp {
                     if self.settings.android_wifi != wifi_before {
                         self.refresh_android_devices(ctx);
                     }
-                    ui.checkbox(
-                        &mut self.settings.android_use_root,
-                        tr(
-                            lang,
-                            "Prefer Root (su) for Agent & Wi-Fi ADB",
-                            "Ưu tiên Root (su) cho Agent & Wi-Fi ADB",
-                        ),
-                    );
                     let selected_label = match self.settings.android_serial.as_deref() {
                         None => {
                             tr(lang, "Auto (first available)", "Tự động (máy đầu tiên)").to_string()
@@ -1345,52 +1377,20 @@ impl MirrovexApp {
                         if ui.small_button(tr(lang, "Refresh", "Làm mới")).clicked() {
                             self.refresh_android_devices(ctx);
                         }
-                        if ui
-                            .small_button(tr(lang, "Enable Wi-Fi ADB", "Bật ADB Wi-Fi"))
-                            .clicked()
-                        {
-                            let serial =
-                                self.settings.android_serial.clone().or_else(|| {
-                                    self.android_devices.first().map(|d| d.serial.clone())
-                                });
-                            if let Some(target) = serial {
-                                let use_root = self.settings.android_use_root;
-                                let tx = self.bg_tx.clone();
-                                let repaint = ctx.clone();
-                                let _ = thread::Builder::new().name("wifi-adb".into()).spawn(
-                                    move || {
-                                        let res = android::enable_wifi_adb(&target, 5555, use_root);
-                                        let _ = tx.send(BgEvent::WifiAdb(res));
-                                        repaint.request_repaint();
-                                    },
-                                );
-                            } else {
-                                self.link_status = Some((
-                                    false,
-                                    tr(
-                                        lang,
-                                        "No Android device selected; connect USB or tap Refresh.",
-                                        "Chưa có máy Android; hãy cắm USB hoặc bấm Làm mới.",
-                                    )
-                                    .to_string(),
-                                ));
-                            }
-                        }
                     });
                     ui.label(
-                    RichText::new(tr(
-                        lang,
-                        "Engine 2.0 streams 60 fps H.264 with 5-finger multi-touch and Game mode.",
-                        "Engine 2.0 truyền H.264 60 fps, đa điểm 5 ngón và Chế độ game.",
-                    ))
-                    .small()
-                    .weak(),
-                );
+                        RichText::new(tr(
+                            lang,
+                            "Engine 2.0 streams 60 fps H.264 with 5-finger multi-touch and Game mode.",
+                            "Engine 2.0 truyền H.264 60 fps, đa điểm 5 ngón và Chế độ game.",
+                        ))
+                        .small()
+                        .weak(),
+                    );
                 }
                 if self.settings.device != self.device_running
                     || self.settings.android_wifi != self.android_wifi_running
                     || self.settings.android_serial != self.android_serial_running
-                    || self.settings.android_use_root != self.android_use_root_running
                 {
                     self.restart_backend(ctx);
                 }
@@ -1606,67 +1606,6 @@ impl MirrovexApp {
                             ui.end_row();
                         }
                     });
-                ui.add_space(8.0);
-                ui.heading(tr(lang, "Kryvanta Link", "Kryvanta Link"));
-                ui.horizontal(|ui| {
-                    let scanning = self.probing_kryvanta;
-                    if ui
-                        .add_enabled(
-                            !scanning,
-                            egui::Button::new(tr(lang, "Scan active apps", "Quét app đang chạy")),
-                        )
-                        .clicked()
-                    {
-                        self.probing_kryvanta = true;
-                        let serial = self
-                            .settings
-                            .android_serial
-                            .clone()
-                            .filter(|s| !s.is_empty());
-                        let tx = self.bg_tx.clone();
-                        let repaint = ctx.clone();
-                        let _ =
-                            thread::Builder::new()
-                                .name("kryvanta-probe".into())
-                                .spawn(move || {
-                                    let res = android::probe_kryvanta_services(serial.as_deref());
-                                    let _ = tx.send(BgEvent::KryvantaProbe(res));
-                                    repaint.request_repaint();
-                                });
-                    }
-                });
-                ui.horizontal_wrapped(|ui| {
-                    for service in android::KryvantaService::ALL {
-                        let is_active = self.active_kryvanta_services.contains(&service);
-                        let mut label =
-                            RichText::new(format!("{} :{}", service.label(), service.port()));
-                        if is_active {
-                            label = label.color(crate::GOOD);
-                        }
-                        if ui.button(label).clicked() {
-                            let serial = self
-                                .settings
-                                .android_serial
-                                .clone()
-                                .filter(|s| !s.is_empty());
-                            let tx = self.bg_tx.clone();
-                            let repaint = ctx.clone();
-                            let _ = thread::Builder::new().name("kryvanta-link".into()).spawn(
-                                move || {
-                                    let res = android::forward_kryvanta_service(
-                                        serial.as_deref(),
-                                        service,
-                                    );
-                                    let _ = tx.send(BgEvent::KryvantaLink(res));
-                                    repaint.request_repaint();
-                                },
-                            );
-                        }
-                    }
-                });
-                if let Some((ok, msg)) = &self.link_status {
-                    ui.colored_label(if *ok { crate::GOOD } else { crate::WARN }, msg);
-                }
 
                 ui.add_space(8.0);
                 ui.heading(tr(lang, "Updates", "Cập nhật"));
@@ -1770,6 +1709,7 @@ impl MirrovexApp {
                             .color(crate::DIM),
                     );
                 });
+                    });
             });
         self.show_settings = open;
     }
@@ -1787,13 +1727,12 @@ impl MirrovexApp {
             .map(|(_, line)| line)
             .collect();
         format!(
-            "Mirrovex: v{}\nHost: {} ({})\nDevice mode: {:?} (Wi-Fi ADB: {}, Root: {})\nStatus: {}\nVideo: {}x{}, {} fps, quality={:?}, hw_decode={}\nMulti-touch: {}\n\nRecent log:\n{}",
+            "Mirrovex: v{}\nHost: {} ({})\nDevice mode: {:?} (Wi-Fi ADB: {})\nStatus: {}\nVideo: {}x{}, {} fps, quality={:?}, hw_decode={}\nMulti-touch: {}\n\nRecent log:\n{}",
             env!("CARGO_PKG_VERSION"),
             std::env::consts::OS,
             std::env::consts::ARCH,
             self.device_running,
             self.android_wifi_running,
-            self.android_use_root_running,
             self.status,
             self.native_size[0],
             self.native_size[1],
@@ -2527,60 +2466,9 @@ impl eframe::App for MirrovexApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        let lang = self.settings.language;
         while let Ok(ev) = self.bg_rx.try_recv() {
             match ev {
                 BgEvent::AndroidDevices(list) => self.android_devices = list,
-                BgEvent::WifiAdb(Ok(msg)) => {
-                    log::info!("{msg}");
-                    self.link_status = Some((true, msg));
-                    self.refresh_android_devices(ctx);
-                }
-                BgEvent::WifiAdb(Err(err)) => {
-                    log::warn!("enable wifi adb failed: {err}");
-                    self.link_status = Some((false, err));
-                }
-                BgEvent::KryvantaLink(Ok((service, url))) => {
-                    log::info!("kryvanta-link: forwarded {} at {url}", service.label());
-                    ctx.open_url(egui::OpenUrl::new_tab(url.clone()));
-                    self.link_status = Some((
-                        true,
-                        format!(
-                            "{} {} ({url})",
-                            tr(lang, "Forwarded", "Đã forward"),
-                            service.label()
-                        ),
-                    ));
-                }
-                BgEvent::KryvantaLink(Err(e)) => {
-                    log::warn!("kryvanta-link: {e}");
-                    self.link_status = Some((false, e));
-                }
-                BgEvent::KryvantaProbe(Ok(services)) => {
-                    self.probing_kryvanta = false;
-                    let summary = if services.is_empty() {
-                        tr(
-                            lang,
-                            "No Kryvanta ports listening on phone yet.",
-                            "Chưa có cổng Kryvanta nào đang mở trên điện thoại.",
-                        )
-                        .to_string()
-                    } else {
-                        let names: Vec<String> = services
-                            .iter()
-                            .map(|s| format!("{} :{}", s.label(), s.port()))
-                            .collect();
-                        format!("{} {}", tr(lang, "Active:", "Đang chạy:"), names.join(", "))
-                    };
-                    let has_any = !services.is_empty();
-                    self.active_kryvanta_services = services;
-                    self.link_status = Some((has_any, summary));
-                }
-                BgEvent::KryvantaProbe(Err(e)) => {
-                    self.probing_kryvanta = false;
-                    log::warn!("kryvanta-probe: {e}");
-                    self.link_status = Some((false, e));
-                }
                 BgEvent::CaptureNotice(ok, msg) => {
                     self.capture_notice = Some((ok, msg, Instant::now()));
                 }
@@ -2648,10 +2536,10 @@ impl eframe::App for MirrovexApp {
         self.picture(ctx);
         let tick_ms = if self.game_mode && self.engine.needs_fast_tick() {
             4
-        } else if self.ready {
+        } else if self.touches.active_count() > 0 || self.recording_started.is_some() {
             16
         } else {
-            100
+            250
         };
         ctx.request_repaint_after(Duration::from_millis(tick_ms));
     }

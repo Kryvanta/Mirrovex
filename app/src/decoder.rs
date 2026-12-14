@@ -293,6 +293,7 @@ pub fn spawn(
     codec: Codec,
     hw_decode: bool,
     recorder: SharedRecorder,
+    on_record_auto_stop: Arc<dyn Fn(Result<PathBuf>) + Send + Sync>,
     repaint: egui::Context,
 ) -> Result<(Decoder, SharedFrame, SharedLatencyMs)> {
     log::info!("decoder mode: hwaccel={hw_decode}, max_height={max_height:?}");
@@ -322,11 +323,14 @@ pub fn spawn(
                         if let Some(rec) = stopped_rec {
                             log::warn!("stopping active recording due to stream geometry change");
                             let repaint_rec = repaint.clone();
+                            let cb = on_record_auto_stop.clone();
                             let _ = thread::Builder::new().name("record-stop".into()).spawn(
                                 move || {
-                                    if let Err(e) = rec.stop() {
+                                    let res = rec.stop();
+                                    if let Err(ref e) = res {
                                         log::warn!("recording stop on stream reset failed: {e:#}");
                                     }
+                                    cb(res);
                                     repaint_rec.request_repaint();
                                 },
                             );
@@ -336,8 +340,8 @@ pub fn spawn(
                     }
                     VideoPacket::Data(buf) => {
                         if let Ok(mut rec_guard) = recorder.lock()
-                            && let Some(rec) = rec_guard.as_mut()
-                            && let Err(e) = rec.push(&buf)
+                            && let Some(rec) = rec_guard.as_ref()
+                            && let Err(e) = rec.try_push(&buf)
                         {
                             log::warn!("recording write error: {e}");
                             *rec_guard = None;

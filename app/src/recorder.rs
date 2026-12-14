@@ -4,8 +4,9 @@ use std::{
     fs::{self, File},
     io::{BufWriter, Write},
     path::{Path, PathBuf},
-    process::{Child, ChildStdin, Stdio},
-    sync::{Arc, Mutex},
+    process::{Child, Stdio},
+    sync::{Arc, Mutex, mpsc},
+    thread::{self, JoinHandle},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -18,80 +19,128 @@ use crate::decoder;
 
 pub type SharedRecorder = Arc<Mutex<Option<Recorder>>>;
 
+fn rotation_metadata_degrees(orientation: Orientation) -> Option<&'static str> {
+    match orientation {
+        Orientation::Portrait => None,
+        Orientation::Cw90 => Some("90"),
+        Orientation::Rot180 => Some("180"),
+        Orientation::Ccw90 => Some("270"),
+    }
+}
+
 pub struct Recorder {
     path: PathBuf,
-    codec: decoder::Codec,
+    tx: Option<mpsc::SyncSender<Vec<u8>>>,
+    writer: Option<JoinHandle<Result<bool>>>,
     child: Child,
-    stdin: Option<ChildStdin>,
-    started_keyframe: bool,
-    cached_params: Vec<u8>,
 }
 
 impl Recorder {
-    pub fn start(path: PathBuf, codec: decoder::Codec) -> Result<Self> {
+    pub fn start(path: PathBuf, codec: decoder::Codec, orientation: Orientation) -> Result<Self> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)
                 .with_context(|| format!("create capture directory {}", parent.display()))?;
         }
         let format = codec.ffmpeg_format();
-        let mut child = decoder::ffmpeg_command()
-            .args([
-                "-hide_banner",
-                "-loglevel",
-                "warning",
-                "-y",
-                "-f",
-                format,
-                "-i",
-                "pipe:0",
-                "-c:v",
-                "copy",
-                "-movflags",
-                "+faststart",
-            ])
-            .arg(&path)
+        let mut cmd = decoder::ffmpeg_command();
+        cmd.args([
+            "-hide_banner",
+            "-loglevel",
+            "warning",
+            "-y",
+            "-use_wallclock_as_timestamps",
+            "1",
+            "-f",
+            format,
+            "-i",
+            "pipe:0",
+            "-c:v",
+            "copy",
+        ]);
+        if let Some(rot) = rotation_metadata_degrees(orientation) {
+            cmd.args(["-metadata:s:v:0", &format!("rotate={rot}")]);
+        }
+        cmd.args(["-movflags", "+faststart"]).arg(&path);
+        let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .context("cannot start ffmpeg for recording")?;
-        let stdin = child.stdin.take();
+        let mut stdin = child.stdin.take().context("missing recorder stdin pipe")?;
+        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(32);
+        let writer = thread::Builder::new()
+            .name("record-writer".into())
+            .spawn(move || -> Result<bool> {
+                let mut started_keyframe = false;
+                let mut cached_params = Vec::new();
+                while let Ok(chunk) = rx.recv() {
+                    if !started_keyframe {
+                        if has_param_sets(codec, &chunk) && !has_keyframe(codec, &chunk) {
+                            if cached_params.len() + chunk.len() > 8192 {
+                                cached_params.clear();
+                            }
+                            cached_params.extend_from_slice(&chunk);
+                            continue;
+                        }
+                        if !has_keyframe(codec, &chunk) {
+                            continue;
+                        }
+                        if !has_param_sets(codec, &chunk) && !cached_params.is_empty() {
+                            stdin.write_all(&cached_params)?;
+                        }
+                        started_keyframe = true;
+                    }
+                    stdin.write_all(&chunk)?;
+                }
+                let _ = stdin.flush();
+                drop(stdin);
+                Ok(started_keyframe)
+            })
+            .context("cannot spawn recorder writer thread")?;
         Ok(Self {
             path,
-            codec,
+            tx: Some(tx),
+            writer: Some(writer),
             child,
-            stdin,
-            started_keyframe: false,
-            cached_params: Vec::new(),
         })
     }
 
-    pub fn push(&mut self, chunk: &[u8]) -> Result<()> {
-        let Some(stdin) = self.stdin.as_mut() else {
+    /// Non-blocking enqueue so the live decoder thread never stalls on disk or muxer I/O.
+    pub fn try_push(&self, chunk: &[u8]) -> Result<()> {
+        let Some(tx) = self.tx.as_ref() else {
             return Ok(());
         };
-        if !self.started_keyframe {
-            if has_param_sets(self.codec, chunk) && !has_keyframe(self.codec, chunk) {
-                if self.cached_params.len() + chunk.len() > 8192 {
-                    self.cached_params.clear();
-                }
-                self.cached_params.extend_from_slice(chunk);
-                return Ok(());
+        match tx.try_send(chunk.to_vec()) {
+            Ok(()) => Ok(()),
+            Err(mpsc::TrySendError::Full(_)) => {
+                log::warn!("recorder queue full; dropping video chunk to keep live stream smooth");
+                Ok(())
             }
-            if !has_keyframe(self.codec, chunk) {
-                return Ok(());
-            }
-            if !has_param_sets(self.codec, chunk) && !self.cached_params.is_empty() {
-                stdin.write_all(&self.cached_params)?;
-            }
-            self.started_keyframe = true;
+            Err(mpsc::TrySendError::Disconnected(_)) => bail!("recorder writer stopped"),
         }
-        stdin.write_all(chunk)?;
-        Ok(())
     }
 
     pub fn stop(mut self) -> Result<PathBuf> {
-        drop(self.stdin.take());
+        drop(self.tx.take());
+        let started_keyframe = match self.writer.take() {
+            Some(handle) => match handle.join() {
+                Ok(Ok(v)) => v,
+                Ok(Err(e)) => {
+                    let _ = self.child.kill();
+                    let _ = self.child.wait();
+                    let _ = fs::remove_file(&self.path);
+                    return Err(e);
+                }
+                Err(_) => {
+                    let _ = self.child.kill();
+                    let _ = self.child.wait();
+                    let _ = fs::remove_file(&self.path);
+                    bail!("recorder writer panicked");
+                }
+            },
+            None => false,
+        };
         let deadline = Instant::now() + Duration::from_secs(5);
         let status = loop {
             if let Some(st) = self.child.try_wait()? {
@@ -104,7 +153,7 @@ impl Recorder {
             }
             std::thread::sleep(Duration::from_millis(25));
         };
-        if !self.started_keyframe {
+        if !started_keyframe {
             let _ = fs::remove_file(&self.path);
             bail!("no keyframe received before recording stopped");
         }
@@ -117,10 +166,13 @@ impl Recorder {
 
 impl Drop for Recorder {
     fn drop(&mut self) {
-        drop(self.stdin.take());
+        drop(self.tx.take());
         if matches!(self.child.try_wait(), Ok(None)) {
             let _ = self.child.kill();
             let _ = self.child.wait();
+        }
+        if let Some(handle) = self.writer.take() {
+            let _ = handle.join();
         }
     }
 }
@@ -233,5 +285,35 @@ pub(crate) fn has_param_sets(codec: decoder::Codec, data: &[u8]) -> bool {
     match codec {
         decoder::Codec::Hevc => has_annexb_nal(data, |h| (32..=34).contains(&((h >> 1) & 0x3F))),
         decoder::Codec::H264 => has_annexb_nal(data, |h| matches!(h & 0x1F, 7 | 8)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn h264_and_hevc_nal_detection() {
+        let h264_sps = [0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1e];
+        let h264_idr = [0, 0, 0, 1, 0x65, 0x88, 0x84];
+        let h264_non_idr = [0, 0, 0, 1, 0x41, 0x9a];
+
+        assert!(has_param_sets(decoder::Codec::H264, &h264_sps));
+        assert!(!has_keyframe(decoder::Codec::H264, &h264_sps));
+        assert!(has_keyframe(decoder::Codec::H264, &h264_idr));
+        assert!(!has_keyframe(decoder::Codec::H264, &h264_non_idr));
+
+        let hevc_vps = [0, 0, 0, 1, 32 << 1, 0x01];
+        let hevc_idr = [0, 0, 0, 1, 19 << 1, 0x01];
+        assert!(has_param_sets(decoder::Codec::Hevc, &hevc_vps));
+        assert!(has_keyframe(decoder::Codec::Hevc, &hevc_idr));
+    }
+
+    #[test]
+    fn utc_timestamp_and_rotation_metadata() {
+        assert_eq!(utc_ymdhms(0), (1970, 1, 1, 0, 0, 0));
+        assert_eq!(rotation_metadata_degrees(Orientation::Portrait), None);
+        assert_eq!(rotation_metadata_degrees(Orientation::Ccw90), Some("270"));
+        assert_eq!(rotation_metadata_degrees(Orientation::Cw90), Some("90"));
     }
 }

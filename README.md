@@ -18,7 +18,7 @@
 
 - 60 fps mirroring with hardware HEVC (iPhone) and H.264 (Android) decoding.
 - Game mode with mouse look, `WASD` joystick, multi-touch, and JSON key mapping profiles.
-- PNG screenshots, MP4 recording, APK/file transfer, and Kryvanta Link USB port forwarding.
+- PNG screenshots, MP4 recording, and drag-and-drop APK/file transfer.
 
 ## Requirements
 
