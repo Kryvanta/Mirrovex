@@ -301,11 +301,11 @@ unsafe fn init_gl_state(gl: &glow::Context) -> Result<GlState, String> {
         gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
         let stride = (4 * std::mem::size_of::<f32>()) as i32;
         if let Some(pos_loc) = gl.get_attrib_location(program, "a_pos") {
-            gl.enable_vertex_array_attrib(vao, pos_loc);
+            gl.enable_vertex_attrib_array(pos_loc);
             gl.vertex_attrib_pointer_f32(pos_loc, 2, glow::FLOAT, false, stride, 0);
         }
         if let Some(uv_loc) = gl.get_attrib_location(program, "a_uv") {
-            gl.enable_vertex_array_attrib(vao, uv_loc);
+            gl.enable_vertex_attrib_array(uv_loc);
             gl.vertex_attrib_pointer_f32(
                 uv_loc,
                 2,
