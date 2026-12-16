@@ -1848,7 +1848,7 @@ dependencies = [
 
 [[package]]
 name = "mirrovex"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "cpal",
@@ -1876,7 +1876,7 @@ dependencies = [
 
 [[package]]
 name = "mv-device"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "idevice",
  "log",
@@ -1888,7 +1888,7 @@ dependencies = [
 
 [[package]]
 name = "mv-keymap"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "log",
  "mv-touch",
@@ -1898,7 +1898,7 @@ dependencies = [
 
 [[package]]
 name = "mv-touch"
-version = "1.0.0"
+version = "1.0.1"
 
 [[package]]
 name = "ndk"
