@@ -27,6 +27,10 @@ const MSG_AUDIO_CONFIG: u8 = 3;
 const MSG_AUDIO_DATA: u8 = 4;
 const MSG_CLIPBOARD: u8 = 5;
 const MSG_ACTIVE_APP: u8 = 6;
+const MSG_TELEMETRY: u8 = 7;
+
+const CODEC_H264: u8 = 0;
+const CODEC_HEVC: u8 = 1;
 
 const CMD_TOUCH_FRAME: u8 = 1;
 const CMD_KEY_EVENT: u8 = 2;
@@ -58,12 +62,26 @@ pub struct AndroidDevice {
     state: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MdnsService {
+    pub instance: String,
+    pub service_type: String,
+    pub address: String,
+}
+
+impl MdnsService {
+    pub fn is_pairing(&self) -> bool {
+        self.service_type.contains("pairing")
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct AndroidConfig {
     pub max_height: Option<u32>,
     pub include_wifi: bool,
     pub selected_serial: Option<String>,
     pub enable_audio: bool,
+    pub prefer_hevc: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,11 +91,12 @@ struct VideoConfig {
     enc_width: u32,
     enc_height: u32,
     rotation: u8,
+    codec: u8,
 }
 
 impl VideoConfig {
     fn from_bytes(buf: &[u8]) -> Option<Self> {
-        if buf.len() != 17 {
+        if buf.len() != 17 && buf.len() != 18 {
             return None;
         }
         Some(Self {
@@ -86,6 +105,7 @@ impl VideoConfig {
             enc_width: u32::from_be_bytes([buf[8], buf[9], buf[10], buf[11]]),
             enc_height: u32::from_be_bytes([buf[12], buf[13], buf[14], buf[15]]),
             rotation: buf[16],
+            codec: if buf.len() == 18 { buf[17] } else { CODEC_H264 },
         })
     }
 }
@@ -294,9 +314,11 @@ fn build_agent_command(
     socket_name: &str,
     max_size: u32,
     bitrate: u32,
+    prefer_hevc: bool,
 ) -> String {
+    let codec_arg = if prefer_hevc { "hevc" } else { "h264" };
     format!(
-        "CLASSPATH={remote_path} app_process / dev.kryvanta.mirrovex.Agent {socket_name} {max_size} {bitrate} 60"
+        "CLASSPATH={remote_path} app_process / dev.kryvanta.mirrovex.Agent {socket_name} {max_size} {bitrate} 60 {codec_arg}"
     )
 }
 
@@ -306,6 +328,123 @@ pub fn list_devices(include_wifi: bool) -> Result<Vec<AndroidDevice>, String> {
         .into_iter()
         .filter(|d| d.state == "device" && (include_wifi || !d.is_wifi))
         .collect())
+}
+
+fn validate_host_port(raw: &str) -> Result<String, String> {
+    let addr = raw.trim();
+    let Some((host, port_str)) = addr.rsplit_once(':') else {
+        return Err("expected IP:Port (for example 192.168.1.20:37421)".into());
+    };
+    if host.trim().is_empty() {
+        return Err("missing host before ':'".into());
+    }
+    let port: u16 = port_str
+        .trim()
+        .parse()
+        .map_err(|_| "invalid port number".to_string())?;
+    if port == 0 {
+        return Err("port must be greater than 0".into());
+    }
+    Ok(format!("{}:{port}", host.trim()))
+}
+
+pub(crate) fn parse_mdns_services(raw: &str) -> Vec<MdnsService> {
+    raw.lines()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with("List of") || trimmed.starts_with('*') {
+                return None;
+            }
+            let parts: Vec<&str> = trimmed.split_whitespace().collect();
+            if parts.len() < 3 {
+                return None;
+            }
+            let service_type = parts[1];
+            if !service_type.contains("_adb") {
+                return None;
+            }
+            let address = parts[2];
+            if !address.contains(':') {
+                return None;
+            }
+            Some(MdnsService {
+                instance: parts[0].to_owned(),
+                service_type: service_type.to_owned(),
+                address: address.to_owned(),
+            })
+        })
+        .collect()
+}
+
+/// Discovers nearby Android 11+ Wireless Debugging devices advertised via mDNS on the LAN.
+pub fn discover_wifi_services() -> Result<Vec<MdnsService>, String> {
+    let raw = output(&["mdns", "services"])?;
+    Ok(parse_mdns_services(&raw))
+}
+
+/// Pairs an Android 11+ Wireless Debugging endpoint using its 6-digit pairing code.
+pub fn pair_wifi(addr: &str, code: &str) -> Result<String, String> {
+    let endpoint = validate_host_port(addr)?;
+    let digits: String = code.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.len() != 6 {
+        return Err("pairing code must be 6 digits".into());
+    }
+    let out = output(&["pair", &endpoint, &digits])?;
+    let trimmed = out.trim();
+    if trimmed.to_lowercase().contains("failed") || trimmed.to_lowercase().contains("error") {
+        return Err(trimmed.to_owned());
+    }
+    Ok(if trimmed.is_empty() {
+        format!("Paired {endpoint}")
+    } else {
+        trimmed.to_owned()
+    })
+}
+
+/// Connects ADB to an Android Wireless Debugging or TCP/IP `IP:Port` endpoint.
+pub fn connect_wifi(addr: &str) -> Result<String, String> {
+    let endpoint = validate_host_port(addr)?;
+    let out = output(&["connect", &endpoint])?;
+    let trimmed = out.trim();
+    let lower = trimmed.to_lowercase();
+    if lower.contains("failed") || lower.contains("unable") || lower.contains("cannot") {
+        return Err(trimmed.to_owned());
+    }
+    Ok(if trimmed.is_empty() {
+        format!("Connected {endpoint}")
+    } else {
+        trimmed.to_owned()
+    })
+}
+
+fn parse_device_wlan_ip(route_output: &str) -> Option<String> {
+    for line in route_output.lines() {
+        let mut iter = line.split_whitespace();
+        while let Some(tok) = iter.next() {
+            if tok == "src"
+                && let Some(ip) = iter.next()
+                && ip.contains('.')
+                && !ip.starts_with("127.")
+            {
+                return Some(ip.to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// Switches a USB-connected Android phone into ADB TCP/IP mode on port 5555 and connects to it.
+pub fn enable_tcpip_over_usb(serial: Option<&str>) -> Result<String, String> {
+    let target = resolve_adb_target(serial)?;
+    if is_wifi_serial(&target) {
+        return Ok(format!("Already connected over Wi-Fi ({target})"));
+    }
+    let route = output(&["-s", &target, "shell", "ip", "route"])?;
+    let ip = parse_device_wlan_ip(&route)
+        .ok_or_else(|| "could not detect phone Wi-Fi IP (join the same Wi-Fi first)".to_string())?;
+    output(&["-s", &target, "tcpip", "5555"])?;
+    std::thread::sleep(Duration::from_millis(600));
+    connect_wifi(&format!("{ip}:5555"))
 }
 
 fn select_device(list: &str, cfg: &AndroidConfig) -> Result<String, String> {
@@ -349,13 +488,14 @@ fn resolve_device(cfg: &AndroidConfig) -> Result<String, String> {
     select_device(&list, cfg)
 }
 
-fn bitrate_for_max_height(max_height: Option<u32>) -> u32 {
-    match max_height {
+fn bitrate_for_max_height(max_height: Option<u32>, hevc: bool) -> u32 {
+    let base = match max_height {
         Some(h) if h <= 960 => 6_000_000,
         Some(h) if h <= 1280 => 8_000_000,
         Some(h) if h <= 1920 => 12_000_000,
         _ => 16_000_000,
-    }
+    };
+    if hevc { (base * 65) / 100 } else { base }
 }
 
 fn ensure_agent_pushed(serial: &str) -> Result<String, String> {
@@ -452,9 +592,12 @@ fn encode_touch_frame(contacts: &[Contact]) -> Vec<u8> {
 
 fn android_keycode(button: Button) -> i32 {
     match button {
-        Button::Home => 3,      // KEYCODE_HOME
-        Button::Back => 4,      // KEYCODE_BACK
-        Button::Recents => 187, // KEYCODE_APP_SWITCH
+        Button::Home => 3,        // KEYCODE_HOME
+        Button::Lock => 26,       // KEYCODE_POWER
+        Button::VolumeUp => 24,   // KEYCODE_VOLUME_UP
+        Button::VolumeDown => 25, // KEYCODE_VOLUME_DOWN
+        Button::Back => 4,        // KEYCODE_BACK
+        Button::Recents => 187,   // KEYCODE_APP_SWITCH
     }
 }
 
@@ -570,8 +713,14 @@ fn session_agent_inner(
     };
 
     let max_size = cfg.max_height.unwrap_or(0);
-    let bitrate = bitrate_for_max_height(cfg.max_height);
-    let agent_cmd = build_agent_command(&remote_path, &socket_name, max_size, bitrate);
+    let bitrate = bitrate_for_max_height(cfg.max_height, cfg.prefer_hevc);
+    let agent_cmd = build_agent_command(
+        &remote_path,
+        &socket_name,
+        max_size,
+        bitrate,
+        cfg.prefer_hevc,
+    );
     let mut child = ChildGuard(
         adb()
             .args(["-s", serial, "shell", &agent_cmd])
@@ -653,13 +802,24 @@ fn session_agent_inner(
             }
         }
     };
+    if cfg.prefer_hevc && initial_cfg.codec != CODEC_HEVC {
+        return Err(AgentError::Fatal(
+            "Android device does not support H.265 encoding; disable H.265 in Settings".into(),
+        ));
+    }
+    let active_codec = if initial_cfg.codec == CODEC_HEVC {
+        crate::decoder::Codec::Hevc
+    } else {
+        crate::decoder::Codec::H264
+    };
     log::info!(
-        "android-agent ready: logical {}x{}, enc {}x{}, rot {}",
+        "android-agent ready: logical {}x{}, enc {}x{}, rot {}, codec {:?}",
         initial_cfg.logical_width,
         initial_cfg.logical_height,
         initial_cfg.enc_width,
         initial_cfg.enc_height,
-        initial_cfg.rotation
+        initial_cfg.rotation,
+        active_codec
     );
 
     let video_tx = io.video.clone();
@@ -695,10 +855,8 @@ fn session_agent_inner(
                         }
                     }
                     MSG_VIDEO_DATA => {
-                        let is_params =
-                            crate::recorder::has_param_sets(crate::decoder::Codec::H264, &payload);
-                        let is_key =
-                            crate::recorder::has_keyframe(crate::decoder::Codec::H264, &payload);
+                        let is_params = crate::recorder::has_param_sets(active_codec, &payload);
+                        let is_key = crate::recorder::has_keyframe(active_codec, &payload);
                         if is_params && !is_key {
                             cached_params = payload.clone();
                         }
@@ -758,6 +916,12 @@ fn session_agent_inner(
                             let _ = event_tx.send(DeviceEvent::ActiveApp(pkg));
                         }
                     }
+                    MSG_TELEMETRY if payload.len() == 4 => {
+                        let delay_us =
+                            u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                        let delay_ms = (delay_us / 1000).min(u16::MAX as u32) as u16;
+                        let _ = event_tx.send(DeviceEvent::EncodeLatencyMs(delay_ms));
+                    }
                     _ => {}
                 }
             }
@@ -778,9 +942,11 @@ fn session_agent_inner(
             multi_touch: true,
             manual_rotate: false,
             android_nav: true,
+            hardware_buttons: true,
             audio: true,
             screen_power: true,
             clipboard: true,
+            wifi: is_wifi_serial(serial),
         },
     });
 
@@ -915,5 +1081,29 @@ emulator-5554          device model:sdk
         );
         assert_eq!(&pkt[5..5 + utf8.len()], utf8);
         assert_eq!(pkt[5 + utf8.len()], 1);
+    }
+
+    #[test]
+    fn parse_mdns_services_and_wlan_ip() {
+        let raw = "\
+List of discovered mdns services
+adb-R5CW70YRZKZ-abc123\t_adb-tls-connect._tcp\t192.168.1.44:39125
+studio-pair-99\t_adb-tls-pairing._tcp\t192.168.1.44:41203
+other-service\t_http._tcp\t192.168.1.1:80
+";
+        let services = parse_mdns_services(raw);
+        assert_eq!(services.len(), 2);
+        assert_eq!(services[0].address, "192.168.1.44:39125");
+        assert!(!services[0].is_pairing());
+        assert_eq!(services[1].address, "192.168.1.44:41203");
+        assert!(services[1].is_pairing());
+
+        let route = "192.168.1.0/24 dev wlan0 proto kernel scope link src 192.168.1.44\n";
+        assert_eq!(parse_device_wlan_ip(route).as_deref(), Some("192.168.1.44"));
+        assert_eq!(
+            validate_host_port(" 192.168.1.44:5555 ").unwrap(),
+            "192.168.1.44:5555"
+        );
+        assert!(validate_host_port("192.168.1.44").is_err());
     }
 }

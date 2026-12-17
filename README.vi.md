@@ -4,7 +4,7 @@
 [![Release](https://img.shields.io/github/v/release/Kryvanta/Mirrovex?style=flat-square)](https://github.com/Kryvanta/Mirrovex/releases)
 [![License](https://img.shields.io/badge/License-AGPL--3.0-8B5CF6?style=flat-square)](LICENSE)
 
-**Mirror và điều khiển iPhone hoặc Android từ Windows / macOS.** Kết nối qua USB (hoặc ADB Wi-Fi trên Android) với 60 fps mirroring, multi-touch và Game mode.
+**Mirror và điều khiển iPhone hoặc Android từ Windows / macOS.** Kết nối qua USB hoặc Wi-Fi với 60 fps mirroring, đa điểm, tay cầm Gamepad và Game mode.
 
 [English](README.md) - [Kryvanta](https://github.com/Kryvanta)
 
@@ -16,9 +16,10 @@
 
 ## Tổng quan
 
-- Mirror 60 fps với hardware decode HEVC (iPhone) và H.264 (Android).
-- Game mode với mouse look, `WASD` joystick, multi-touch và JSON key mapping profiles.
-- Chụp PNG, quay MP4 và kéo thả cài APK / gửi file.
+- Mirror 60 fps với hardware decode HEVC (iPhone và tùy chọn H.265 Android) và H.264, kèm RTCP Frame ACK/RCTL chống vỡ hình trên iOS.
+- Kết nối USB và Wi-Fi cho cả iPhone lẫn Android (tích hợp ghép nối Android Wireless Debugging và quét LAN mDNS trong app).
+- Game mode với mouse look, `WASD` joystick, hỗ trợ tay cầm Xbox/PlayStation/Switch Pro, tự căn nút theo tỉ lệ màn hình và JSON keymap profiles.
+- Đồng bộ clipboard 2 chiều (iPhone & Android), phím cứng (`Lock`, `Vol+`, `Vol-`), chụp PNG, quay MP4 và kéo thả cài APK / gửi file.
 
 ## Yêu cầu
 

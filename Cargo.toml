@@ -3,13 +3,14 @@ resolver = "2"
 members = ["crates/mv-touch", "crates/mv-keymap", "crates/mv-device", "app"]
 
 [workspace.package]
-version = "1.0.1"
+version = "1.1.0"
 edition = "2024"
 license = "AGPL-3.0-only"
 
 [workspace.dependencies]
-# Pinned to a commit: multi-touch HID + display_stream are newer than the last crates.io release.
-idevice = { git = "https://github.com/jkcoxson/idevice", rev = "49e95846aede47a819177fcd51fcfbf92f1087a1", default-features = false, features = [
+# Derrors/idevice fork (v0.1.68-9) + Derrors/jktcp (v0.1.8-3): fixes 8 KB TLS stall on iOS,
+# adds RTCP Frame ACK / RCTL anti-smearing, max_bitrate offers, PasteboardService, and bounded UDP queues.
+idevice = { git = "https://github.com/Derrors/idevice", tag = "v0.1.68-9", default-features = false, features = [
   "ring",
   "usbmuxd",
   "core_device",
@@ -27,6 +28,9 @@ log = "0.4"
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+[patch.crates-io]
+jktcp = { git = "https://github.com/Derrors/jktcp", tag = "v0.1.8-3" }
 
 [profile.release]
 debug = 1

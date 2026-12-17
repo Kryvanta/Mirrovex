@@ -50,6 +50,11 @@ pub struct Profile {
     /// Bundle id of the game, informational.
     #[serde(default)]
     pub game: Option<String>,
+    /// Optional design aspect ratio (width / height, e.g. `2.17` for 19.5:9 landscape).
+    /// When set, controls automatically adapt to other phone aspect ratios by anchoring
+    /// left/right/center HUD clusters in short-edge (height) units.
+    #[serde(default)]
+    pub reference_aspect: Option<f32>,
     /// Key that switches between game mode (mouse captured) and normal mouse = touch.
     #[serde(default = "default_toggle_key")]
     pub toggle_key: String,
@@ -252,6 +257,11 @@ impl Profile {
                 self.toggle_key
             ));
         }
+        if let Some(ref_aspect) = self.reference_aspect
+            && (!ref_aspect.is_finite() || !(0.3..=4.0).contains(&ref_aspect))
+        {
+            return Err("reference_aspect must be in [0.3, 4.0]".into());
+        }
         if joysticks > 1 || cameras > 1 {
             return Err("at most one joystick and one camera".into());
         }
@@ -349,6 +359,9 @@ pub struct Engine {
     profile: Profile,
     orientation: Orientation,
     keys_down: HashSet<String>,
+    /// Continuous analog stick vector from a physical gamepad (`[-1, 1]` on each axis,
+    /// +x right, +y down). Used when keyboard joystick keys are idle.
+    analog_joy: [f32; 2],
     joy: JoyPhase,
     cam: CamState,
     /// Player tuning on top of the profile: [horizontal, vertical] sensitivity multipliers and axis inversion.
@@ -369,6 +382,7 @@ impl Engine {
             profile,
             orientation: Orientation::Ccw90,
             keys_down: HashSet::new(),
+            analog_joy: [0.0, 0.0],
             joy: JoyPhase::Idle,
             cam: CamState::Up,
             cam_scale: [1.0, 1.0],
@@ -433,6 +447,38 @@ impl Engine {
         }
     }
 
+    /// Maps a profile coordinate in `[0, 1]^2` onto the live device aspect ratio.
+    /// When `profile.reference_aspect` is set, buttons near the left edge stay anchored to the
+    /// left edge in short-edge (height) units, buttons near the right edge stay anchored to the
+    /// right edge, and middle buttons stay anchored to the horizontal center.
+    pub fn resolve_point(&self, p: [f32; 2]) -> [f32; 2] {
+        let Some(ref_aspect) = self.profile.reference_aspect else {
+            return p;
+        };
+        if (self.aspect - ref_aspect).abs() < 0.02 || self.aspect <= 0.0 {
+            return p;
+        }
+        let scale = ref_aspect / self.aspect;
+        let x = if p[0] < 0.35 {
+            p[0] * scale
+        } else if p[0] > 0.65 {
+            1.0 - (1.0 - p[0]) * scale
+        } else {
+            0.5 + (p[0] - 0.5) * scale
+        };
+        [x.clamp(0.02, 0.98), p[1].clamp(0.02, 0.98)]
+    }
+
+    fn resolve_radius(&self, radius: f32) -> f32 {
+        let Some(ref_aspect) = self.profile.reference_aspect else {
+            return radius;
+        };
+        if (self.aspect - ref_aspect).abs() < 0.02 || self.aspect <= 0.0 {
+            return radius;
+        }
+        (radius * (ref_aspect / self.aspect)).clamp(0.02, 0.48)
+    }
+
     fn put(&self, t: &mut TouchState, slot: usize, p: [f32; 2]) {
         let _ = t.set(
             slot,
@@ -444,6 +490,7 @@ impl Engine {
     pub fn release_all(&mut self, t: &mut TouchState) {
         t.release_all();
         self.keys_down.clear();
+        self.analog_joy = [0.0, 0.0];
         self.joy = JoyPhase::Idle;
         self.cam = CamState::Up;
         self.buttons.fill(ButtonRt {
@@ -451,6 +498,27 @@ impl Engine {
             pressed_at: None,
         });
         self.macros.fill(MacroPhase::Idle);
+    }
+
+    /// Drives the profile's virtual joystick continuously from a physical gamepad thumbstick
+    /// (`x` right in `-1..=1`, `y` down in `-1..=1`). Magnitude in `(0, 1]` scales throw radius
+    /// proportionally so slight tilt walks and full tilt sprints.
+    pub fn set_analog_joystick(&mut self, x: f32, y: f32, now: Instant, t: &mut TouchState) {
+        let mag = (x * x + y * y).sqrt();
+        let next = if !mag.is_finite() || mag < 1e-3 {
+            [0.0, 0.0]
+        } else if mag > 1.0 {
+            [x / mag, y / mag]
+        } else {
+            [x, y]
+        };
+        if (next[0] - self.analog_joy[0]).abs() < 1e-3
+            && (next[1] - self.analog_joy[1]).abs() < 1e-3
+        {
+            return;
+        }
+        self.analog_joy = next;
+        self.update_joystick(now, t);
     }
 
     /// A key or mouse button changed. Returns true if the profile uses it.
@@ -514,6 +582,7 @@ impl Engine {
     }
 
     fn press_button(&mut self, i: usize, pos: [f32; 2], now: Instant, t: &mut TouchState) {
+        let pos = self.resolve_point(pos);
         match t.free_slot(POOL_FROM) {
             Ok(slot) => {
                 self.put(t, slot, pos);
@@ -550,7 +619,12 @@ impl Engine {
             return None;
         };
         let k = |n: &String| if self.keys_down.contains(n) { 1.0 } else { 0.0 };
-        Some((c, [k(right) - k(left), k(down) - k(up)]))
+        let kb = [k(right) - k(left), k(down) - k(up)];
+        if kb[0] != 0.0 || kb[1] != 0.0 {
+            Some((c, kb))
+        } else {
+            Some((c, self.analog_joy))
+        }
     }
 
     fn joystick_target(&self) -> Option<[f32; 2]> {
@@ -566,22 +640,24 @@ impl Engine {
             return None;
         };
         let len = (dir[0] * dir[0] + dir[1] * dir[1]).sqrt();
-        if len == 0.0 {
+        if len < 1e-3 {
             return None;
         }
         let walking = walk_key
             .as_ref()
             .is_some_and(|w| self.keys_down.contains(w));
-        let r = radius * if walking { *walk_scale } else { 1.0 };
+        let analog_mag = len.min(1.0);
+        let r = self.resolve_radius(*radius) * if walking { *walk_scale } else { analog_mag };
+        let center = self.resolve_point(*center);
         Some([
-            center[0] + dir[0] / len * r,
-            center[1] + dir[1] / len * r * self.aspect,
+            (center[0] + dir[0] / len * r).clamp(0.01, 0.99),
+            (center[1] + dir[1] / len * r * self.aspect).clamp(0.01, 0.99),
         ])
     }
 
     fn joystick_center(&self) -> [f32; 2] {
         match self.joystick() {
-            Some((Control::Joystick { center, .. }, _)) => *center,
+            Some((Control::Joystick { center, .. }, _)) => self.resolve_point(*center),
             _ => [0.5, 0.5],
         }
     }
@@ -889,7 +965,7 @@ impl Engine {
             match self.macros[i] {
                 MacroPhase::Waiting { step, due } if now >= due => {
                     if let Ok(slot) = t.free_slot(POOL_FROM) {
-                        self.put(t, slot, steps[step].pos);
+                        self.put(t, slot, self.resolve_point(steps[step].pos));
                         self.buttons[i].slot = Some(slot);
                         self.macros[i] = MacroPhase::Down {
                             step,
@@ -940,8 +1016,8 @@ impl Engine {
                     radius,
                     ..
                 } => Marker {
-                    pos: *center,
-                    radius: *radius,
+                    pos: self.resolve_point(*center),
+                    radius: self.resolve_radius(*radius),
                     label: format!("{up}{left}{down}{right}"),
                     active: joy_active,
                 },
@@ -954,13 +1030,15 @@ impl Engine {
                 Control::Hold { key, pos }
                 | Control::Tap { key, pos }
                 | Control::Toggle { key, pos } => Marker {
-                    pos: *pos,
+                    pos: self.resolve_point(*pos),
                     radius: 0.0,
                     label: short_label(key),
                     active: self.buttons[i].slot.is_some(),
                 },
                 Control::Macro { key, steps } => Marker {
-                    pos: steps.first().map_or([0.5, 0.5], |s| s.pos),
+                    pos: steps
+                        .first()
+                        .map_or([0.5, 0.5], |s| self.resolve_point(s.pos)),
                     radius: 0.0,
                     label: short_label(key),
                     active: !matches!(self.macros[i], MacroPhase::Idle),
@@ -983,6 +1061,22 @@ pub fn short_label(key: &str) -> String {
         "CapsLock" => "CAP".into(),
         "Tab" => "TAB".into(),
         "Backquote" => "`".into(),
+        "GamepadSouth" => "A".into(),
+        "GamepadEast" => "B".into(),
+        "GamepadWest" => "X".into(),
+        "GamepadNorth" => "Y".into(),
+        "GamepadL1" => "LB".into(),
+        "GamepadR1" => "RB".into(),
+        "GamepadL2" => "LT".into(),
+        "GamepadR2" => "RT".into(),
+        "GamepadL3" => "LS".into(),
+        "GamepadR3" => "RS".into(),
+        "GamepadDPadUp" => "DU".into(),
+        "GamepadDPadDown" => "DD".into(),
+        "GamepadDPadLeft" => "DL".into(),
+        "GamepadDPadRight" => "DR".into(),
+        "GamepadStart" => "ST".into(),
+        "GamepadSelect" => "BK".into(),
         k => k.to_uppercase().chars().take(3).collect(),
     }
 }
@@ -1021,5 +1115,62 @@ mod tests {
         assert_eq!(short_label("MouseLeft"), "LMB");
         assert_eq!(short_label("Space"), "SPC");
         assert_eq!(short_label("Backquote"), "`");
+        assert_eq!(short_label("GamepadSouth"), "A");
+        assert_eq!(short_label("GamepadR2"), "RT");
+    }
+
+    #[test]
+    fn anchor_scaling_preserves_edge_and_center_hud_clusters() {
+        let json = r#"{
+            "name": "Anchor Test",
+            "reference_aspect": 2.0,
+            "controls": [
+                {"type": "tap", "key": "Q", "pos": [0.10, 0.80]},
+                {"type": "tap", "key": "E", "pos": [0.90, 0.80]},
+                {"type": "tap", "key": "Space", "pos": [0.55, 0.90]}
+            ]
+        }"#;
+        let profile = Profile::from_json(json).expect("valid profile");
+        let mut engine = Engine::new(profile);
+        // Wider 2.5:1 screen -> edge distances shrink proportionally in width fraction
+        // so physical distance from left/right/center in height units stays constant.
+        engine.set_aspect(2.5);
+        let left = engine.resolve_point([0.10, 0.80]);
+        let right = engine.resolve_point([0.90, 0.80]);
+        let mid = engine.resolve_point([0.55, 0.90]);
+        assert!((left[0] - 0.08).abs() < 1e-4);
+        assert!((right[0] - 0.92).abs() < 1e-4);
+        assert!((mid[0] - 0.54).abs() < 1e-4);
+    }
+
+    #[test]
+    fn analog_gamepad_joystick_moves_and_releases_cleanly() {
+        let json = r#"{
+            "name": "Gamepad Test",
+            "controls": [
+                {
+                    "type": "joystick",
+                    "up": "W",
+                    "left": "A",
+                    "down": "S",
+                    "right": "D",
+                    "center": [0.16, 0.75],
+                    "radius": 0.08
+                }
+            ]
+        }"#;
+        let profile = Profile::from_json(json).expect("valid profile");
+        let mut engine = Engine::new(profile);
+        let mut touches = TouchState::new();
+        let t0 = Instant::now();
+        engine.set_analog_joystick(0.5, 0.0, t0, &mut touches);
+        assert_eq!(touches.active_count(), 1);
+        engine.tick(
+            t0 + JOY_SETTLE + JOY_DRAG + Duration::from_millis(5),
+            &mut touches,
+        );
+        assert_eq!(touches.active_count(), 1);
+        engine.set_analog_joystick(0.0, 0.0, t0 + Duration::from_millis(80), &mut touches);
+        assert_eq!(touches.active_count(), 0);
     }
 }

@@ -4,7 +4,7 @@
 [![Release](https://img.shields.io/github/v/release/Kryvanta/Mirrovex?style=flat-square)](https://github.com/Kryvanta/Mirrovex/releases)
 [![License](https://img.shields.io/badge/License-AGPL--3.0-8B5CF6?style=flat-square)](LICENSE)
 
-**Mirror and control an iPhone or Android phone from Windows or macOS.** Connect over USB (or ADB Wi-Fi on Android) for 60 fps mirroring, multi-touch, and Game mode.
+**Mirror and control an iPhone or Android phone from Windows or macOS.** Connect over USB or Wi-Fi for 60 fps mirroring, multi-touch, Gamepad, and Game mode.
 
 [Tiếng Việt](README.vi.md) - [Kryvanta](https://github.com/Kryvanta)
 
@@ -16,9 +16,10 @@
 
 ## Highlights
 
-- 60 fps mirroring with hardware HEVC (iPhone) and H.264 (Android) decoding.
-- Game mode with mouse look, `WASD` joystick, multi-touch, and JSON key mapping profiles.
-- PNG screenshots, MP4 recording, and drag-and-drop APK/file transfer.
+- 60 fps mirroring with hardware HEVC (iPhone + optional Android H.265) and H.264 decoding, plus RTCP Frame ACK/RCTL anti-smearing on iOS.
+- USB and Wi-Fi for both iPhone and Android (built-in Android Wireless Debugging pairing and LAN mDNS discovery).
+- Game mode with mouse look, `WASD` joystick, Xbox/PlayStation/Switch Pro gamepad support, aspect-aware anchor scaling, and JSON keymap profiles.
+- Two-way clipboard sync (iPhone and Android), hardware buttons (`Lock`, `Vol+`, `Vol-`), PNG screenshots, MP4 recording, and drag-and-drop APK/file transfer.
 
 ## Requirements
 

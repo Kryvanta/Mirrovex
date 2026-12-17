@@ -1,6 +1,7 @@
 {
   "name": "PUBG Mobile (default HUD)",
   "game": "com.tencent.ig",
+  "reference_aspect": 2.17,
   "toggle_key": "Backquote",
   "controls": [
     {"type": "joystick", "up": "W", "left": "A", "down": "S", "right": "D", "center": [0.165, 0.725], "radius": 0.075, "walk_key": "AltLeft"},

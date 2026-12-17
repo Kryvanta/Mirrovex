@@ -51,6 +51,10 @@ public final class Agent {
     private static final int MSG_AUDIO_DATA = 4;
     private static final int MSG_CLIPBOARD = 5;
     private static final int MSG_ACTIVE_APP = 6;
+    private static final int MSG_TELEMETRY = 7;
+
+    private static final int CODEC_H264 = 0;
+    private static final int CODEC_HEVC = 1;
 
     private static final int CMD_TOUCH_FRAME = 1;
     private static final int CMD_KEY_EVENT = 2;
@@ -69,6 +73,7 @@ public final class Agent {
     private final int maxSize;
     private final int bitRate;
     private final int frameRate;
+    private final boolean preferHevc;
 
     private volatile boolean running = true;
     private volatile LocalSocket activeControlSocket;
@@ -148,11 +153,12 @@ public final class Agent {
         }
     }
 
-    private Agent(String socketName, int maxSize, int bitRate, int frameRate) {
+    private Agent(String socketName, int maxSize, int bitRate, int frameRate, boolean preferHevc) {
         this.socketName = socketName;
         this.maxSize = maxSize;
         this.bitRate = bitRate;
         this.frameRate = frameRate;
+        this.preferHevc = preferHevc;
         for (int i = 0; i < MAX_POINTERS; i++) {
             MotionEvent.PointerProperties p = new MotionEvent.PointerProperties();
             p.toolType = MotionEvent.TOOL_TYPE_FINGER;
@@ -165,19 +171,20 @@ public final class Agent {
 
     public static void main(String[] args) {
         if (args.length < 4) {
-            System.err.println("usage: Agent <socketName> <maxSize> <bitRate> <fps>");
+            System.err.println("usage: Agent <socketName> <maxSize> <bitRate> <fps> [h264|hevc]");
             System.exit(2);
         }
         String socketName = args[0];
         int maxSize = Integer.parseInt(args[1]);
         int bitRate = Integer.parseInt(args[2]);
         int fps = Integer.parseInt(args[3]);
+        boolean preferHevc = args.length >= 5 && "hevc".equalsIgnoreCase(args[4]);
 
         if (Looper.getMainLooper() == null) {
             Looper.prepareMainLooper();
         }
 
-        Agent agent = new Agent(socketName, maxSize, bitRate, fps);
+        Agent agent = new Agent(socketName, maxSize, bitRate, fps, preferHevc);
         try {
             agent.run();
         } catch (Throwable t) {
@@ -406,18 +413,21 @@ public final class Agent {
             int encW = enc[0];
             int encH = enc[1];
 
-            MediaCodec mc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
+            int actualCodec = preferHevc ? CODEC_HEVC : CODEC_H264;
+            MediaCodec mc = createConfiguredEncoder(encW, encH, actualCodec);
+            if (mc == null && actualCodec == CODEC_HEVC) {
+                System.err.println("mirrovex-agent HEVC encoder unavailable, falling back to H.264");
+                actualCodec = CODEC_H264;
+                mc = createConfiguredEncoder(encW, encH, actualCodec);
+            }
+            if (mc == null) {
+                throw new IOException("failed to configure MediaCodec video encoder");
+            }
             Surface surface = null;
             try {
-                try {
-                    mc.configure(createVideoFormat(encW, encH, true), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
-                } catch (Exception e) {
-                    mc.reset();
-                    mc.configure(createVideoFormat(encW, encH, false), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
-                }
                 surface = mc.createInputSurface();
                 createMirrorSurface(spec, encW, encH, surface);
-                sendVideoConfig(spec.logicalWidth, spec.logicalHeight, encW, encH, spec.rotation);
+                sendVideoConfig(spec.logicalWidth, spec.logicalHeight, encW, encH, spec.rotation, actualCodec);
                 mc.start();
             } catch (Throwable t) {
                 if (virtualDisplay != null) {
@@ -511,16 +521,45 @@ public final class Agent {
         }
     }
 
-    private MediaFormat createVideoFormat(int w, int h, boolean withProfile) {
-        MediaFormat format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h);
+    private MediaCodec createConfiguredEncoder(int w, int h, int videoCodec) {
+        String mime = (videoCodec == CODEC_HEVC)
+                ? MediaFormat.MIMETYPE_VIDEO_HEVC
+                : MediaFormat.MIMETYPE_VIDEO_AVC;
+        MediaCodec mc = null;
+        try {
+            mc = MediaCodec.createEncoderByType(mime);
+            try {
+                mc.configure(createVideoFormat(mime, w, h, true), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+            } catch (Exception e) {
+                mc.reset();
+                mc.configure(createVideoFormat(mime, w, h, false), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+            }
+            return mc;
+        } catch (Throwable t) {
+            if (mc != null) {
+                try {
+                    mc.release();
+                } catch (Throwable ignored) {
+                }
+            }
+            return null;
+        }
+    }
+
+    private MediaFormat createVideoFormat(String mime, int w, int h, boolean withProfile) {
+        MediaFormat format = MediaFormat.createVideoFormat(mime, w, h);
         format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
         format.setInteger(MediaFormat.KEY_BIT_RATE, bitRate);
         format.setInteger(MediaFormat.KEY_FRAME_RATE, frameRate);
         format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2);
         format.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000L);
         if (withProfile) {
-            format.setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline);
-            format.setInteger(MediaFormat.KEY_LEVEL, MediaCodecInfo.CodecProfileLevel.AVCLevel41);
+            if (MediaFormat.MIMETYPE_VIDEO_HEVC.equals(mime)) {
+                format.setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain);
+            } else {
+                format.setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline);
+                format.setInteger(MediaFormat.KEY_LEVEL, MediaCodecInfo.CodecProfileLevel.AVCLevel41);
+            }
             if (Build.VERSION.SDK_INT >= 30) {
                 format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1);
             }
@@ -613,6 +652,8 @@ public final class Agent {
         MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
         byte[] codecConfig = null;
         byte[] scratch = new byte[0];
+        byte[] telemetryBuf = new byte[4];
+        long lastTelemetryMs = 0L;
         boolean unexpectedExit = false;
         while (running && codec == mc) {
             int idx;
@@ -651,6 +692,21 @@ public final class Agent {
                         }
                         buf.get(scratch, 0, info.size);
                         sendVideoFrame(MSG_VIDEO_DATA, scratch, info.size);
+                    }
+                    if (!isConfig && info.presentationTimeUs > 0) {
+                        long nowMs = SystemClock.uptimeMillis();
+                        if (nowMs - lastTelemetryMs >= 250L) {
+                            long delayUs = (System.nanoTime() / 1000L) - info.presentationTimeUs;
+                            if (delayUs > 0 && delayUs <= 500_000L) {
+                                int d = (int) delayUs;
+                                telemetryBuf[0] = (byte) (d >>> 24);
+                                telemetryBuf[1] = (byte) (d >>> 16);
+                                telemetryBuf[2] = (byte) (d >>> 8);
+                                telemetryBuf[3] = (byte) d;
+                                sendVideoFrame(MSG_TELEMETRY, telemetryBuf, 4);
+                                lastTelemetryMs = nowMs;
+                            }
+                        }
                     }
                 }
             } catch (IOException e) {
@@ -701,13 +757,14 @@ public final class Agent {
         }
     }
 
-    private void sendVideoConfig(int logicalW, int logicalH, int encW, int encH, int rotation) throws IOException {
-        ByteBuffer payload = ByteBuffer.allocate(17);
+    private void sendVideoConfig(int logicalW, int logicalH, int encW, int encH, int rotation, int videoCodec) throws IOException {
+        ByteBuffer payload = ByteBuffer.allocate(18);
         payload.putInt(logicalW);
         payload.putInt(logicalH);
         payload.putInt(encW);
         payload.putInt(encH);
         payload.put((byte) (rotation & 0xFF));
+        payload.put((byte) (videoCodec & 0xFF));
         byte[] raw = payload.array();
         sendVideoFrame(MSG_VIDEO_CONFIG, raw, raw.length);
     }

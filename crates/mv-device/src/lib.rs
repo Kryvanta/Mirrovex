@@ -2,19 +2,31 @@
 //! Streams H.264/HEVC video and sends multi-touch HID reports over userspace CoreDeviceProxy/RSD tunnels
 //! in a single session via [`run`].
 
-use std::{future::Future, pin::Pin, time::Duration};
+use std::{
+    future::Future,
+    pin::Pin,
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicI64, Ordering},
+    },
+    time::{Duration, Instant},
+};
 
+pub use idevice::core_device::DEFAULT_SCREEN_VIDEO_BITRATE;
 use idevice::{
     Idevice, IdeviceError, IdeviceService, ReadWrite, RsdService,
     core_device::{
-        CallInfoBlob, CoreDeviceServiceClient, DisplayServiceClient, HevcDepacketizer, ReportBlock,
-        RtpPacket, build_keyframe_request, build_liveness, build_screen_audio_offer,
-        build_screen_video_offer, build_start_audio_parameters, build_start_video_parameters,
+        CallInfoBlob, CoreDeviceServiceClient, DataInclusionPolicy, DisplayServiceClient,
+        GENERAL_PASTEBOARD, HevcDepacketizer, PasteboardServiceClient, PasteboardSourceMetadata,
+        PasteboardWriteItem, ReportBlock, RtpPacket, build_frame_ack, build_keyframe_request,
+        build_liveness, build_rctl, build_screen_audio_offer, build_screen_video_offer,
+        build_start_audio_parameters, build_start_video_parameters,
         hid::{ButtonState, IndigoHidClient, TouchscreenContact, UniversalHidServiceClient},
         is_rtcp,
     },
     core_device_proxy::CoreDeviceProxy,
     http::HttpRequest,
+    lockdown::LockdownClient,
     pairing_file::PairingFile,
     provider::IdeviceProvider,
     rsd::RsdHandshake,
@@ -29,6 +41,35 @@ mod ddi;
 const CLIENT_SUPPORTED_FEATURES: u64 = 140;
 /// backboardd needs a moment to authenticate the HID surfaces against a fresh media stream.
 const HID_AUTH_SETTLE: Duration = Duration::from_millis(400);
+/// Indigo RemoteXPC handshake is one-way; wait 200 ms before the first Indigo button/key event
+/// so iOS does not silently drop it (empirically verified in Derrors/iphone-control).
+const INDIGO_SETTLE: Duration = Duration::from_millis(200);
+const RCTL_INTERVAL: Duration = Duration::from_millis(50);
+const PASTEBOARD_POLL: Duration = Duration::from_millis(1200);
+const WIRELESS_LOCKDOWN_DOMAIN: &str = "com.apple.mobile.wireless_lockdown";
+const KEY_LEFT_GUI: u64 = 0xE3;
+const KEY_V: u64 = 0x19;
+
+/// Configuration for the iPhone CoreDevice backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IphoneConfig {
+    /// Also connect to Wi-Fi paired iPhones advertised by usbmuxd (USB is still preferred when plugged in).
+    pub include_wifi: bool,
+    /// Maximum HEVC bitrate negotiated in the display stream offer (bits/s).
+    pub max_bitrate: u32,
+    /// Enable 2-way iPhone pasteboard sync via `com.apple.coredevice.pasteboardservice`.
+    pub enable_clipboard: bool,
+}
+
+impl Default for IphoneConfig {
+    fn default() -> Self {
+        Self {
+            include_wifi: false,
+            max_bitrate: DEFAULT_SCREEN_VIDEO_BITRATE,
+            enable_clipboard: true,
+        }
+    }
+}
 
 /// Capabilities supported by the active device connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -36,9 +77,11 @@ pub struct DeviceCapabilities {
     pub multi_touch: bool,
     pub manual_rotate: bool,
     pub android_nav: bool,
+    pub hardware_buttons: bool,
     pub audio: bool,
     pub screen_power: bool,
     pub clipboard: bool,
+    pub wifi: bool,
 }
 
 /// Audio configuration or PCM chunk (signed 16-bit little-endian) streamed from the device.
@@ -82,6 +125,8 @@ pub enum DeviceEvent {
     Clipboard(String),
     /// Foreground Android package changed (e.g. `com.dts.freefireth`).
     ActiveApp(String),
+    /// On-device hardware encode latency in milliseconds reported by the agent.
+    EncodeLatencyMs(u16),
 }
 
 /// Channels the app hands to [`run`].
@@ -105,15 +150,21 @@ pub struct DeviceIo {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Button {
     Home,
+    Lock,
+    VolumeUp,
+    VolumeDown,
     Back,
     Recents,
 }
 
 impl Button {
-    /// (HID usage page, usage, hold time) - Consumer-page Menu is the iPhone Home button.
+    /// (HID usage page, usage, hold time) for iOS Indigo Consumer-page buttons.
     fn usage(self) -> Option<(u64, u64, Duration)> {
         match self {
             Button::Home => Some((0x0C, 0x40, Duration::from_millis(80))),
+            Button::Lock => Some((0x0C, 0x30, Duration::from_millis(200))),
+            Button::VolumeUp => Some((0x0C, 0xE9, Duration::from_millis(80))),
+            Button::VolumeDown => Some((0x0C, 0xEA, Duration::from_millis(80))),
             Button::Back | Button::Recents => None,
         }
     }
@@ -221,7 +272,10 @@ impl IdeviceProvider for NoDelayUsbmuxdProvider {
     }
 }
 
-async fn first_usb_provider(label: &str) -> Result<(String, Box<dyn IdeviceProvider>), String> {
+async fn select_iphone_provider(
+    label: &str,
+    include_wifi: bool,
+) -> Result<(String, bool, Box<dyn IdeviceProvider>), String> {
     let addr =
         UsbmuxdAddr::from_env_var().map_err(|e| format!("bad USBMUXD_SOCKET_ADDRESS: {e:?}"))?;
     let mut mux = connect_mux(&addr, 1).await.map_err(|e| {
@@ -231,12 +285,27 @@ async fn first_usb_provider(label: &str) -> Result<(String, Box<dyn IdeviceProvi
         .get_devices()
         .await
         .map_err(|e| format!("usbmuxd list failed: {e:?}"))?;
-    let dev = devs
-        .iter()
-        .find(|d| d.connection_type == Connection::Usb)
-        .ok_or_else(|| "no iPhone on USB: plug it in, unlock it and tap Trust".to_string())?;
+    let usb_dev = devs.iter().find(|d| d.connection_type == Connection::Usb);
+    let wifi_dev = if include_wifi {
+        devs.iter()
+            .find(|d| matches!(d.connection_type, Connection::Network(_)))
+    } else {
+        None
+    };
+    let (dev, is_wifi) = match (usb_dev, wifi_dev) {
+        (Some(d), _) => (d, false),
+        (None, Some(d)) => (d, true),
+        (None, None) => {
+            return Err(if include_wifi {
+                "no iPhone on USB or Wi-Fi: plug it in once, unlock it and tap Trust".to_string()
+            } else {
+                "no iPhone on USB: plug it in, unlock it and tap Trust".to_string()
+            });
+        }
+    };
     Ok((
         dev.udid.clone(),
+        is_wifi,
         Box::new(NoDelayUsbmuxdProvider {
             addr,
             tag: dev.device_id,
@@ -247,23 +316,65 @@ async fn first_usb_provider(label: &str) -> Result<(String, Box<dyn IdeviceProvi
     ))
 }
 
+async fn enable_wifi_connections_best_effort(provider: &dyn IdeviceProvider) {
+    let _ = tokio::time::timeout(Duration::from_secs(4), async {
+        let Ok(mut lockdown) = LockdownClient::connect(provider).await else {
+            return;
+        };
+        let Ok(pairing) = provider.get_pairing_file().await else {
+            return;
+        };
+        if lockdown.start_session(&pairing).await.is_err() {
+            return;
+        }
+        let already = lockdown
+            .get_value(
+                Some("EnableWifiConnections"),
+                Some(WIRELESS_LOCKDOWN_DOMAIN),
+            )
+            .await
+            .ok()
+            .and_then(|v| v.as_boolean())
+            .unwrap_or(false);
+        if !already {
+            match lockdown
+                .set_value(
+                    "EnableWifiConnections",
+                    true.into(),
+                    Some(WIRELESS_LOCKDOWN_DOMAIN),
+                )
+                .await
+            {
+                Ok(()) => log::info!("enabled iPhone Wi-Fi connections via lockdown"),
+                Err(e) => log::debug!("could not enable iPhone Wi-Fi connections: {e:?}"),
+            }
+        }
+    })
+    .await;
+}
+
+/// Connect, stream and accept touches with default settings.
+pub async fn run(io: DeviceIo) {
+    run_with_config(io, IphoneConfig::default()).await;
+}
+
 /// Connect, stream and accept touches. Reconnects (every 2 s) after the device goes away, until
 /// the app drops its channels.
-pub async fn run(mut io: DeviceIo) {
+pub async fn run_with_config(mut io: DeviceIo, cfg: IphoneConfig) {
     let ev = io.events.clone();
     let send = |e: DeviceEvent| {
         let _ = ev.send(e);
     };
     loop {
-        if io.cancelled.load(std::sync::atomic::Ordering::Relaxed) || io.touches.is_closed() {
+        if io.cancelled.load(Ordering::Relaxed) || io.touches.is_closed() {
             return;
         }
-        match session(&mut io, &send).await {
+        match session(&mut io, cfg, &send).await {
             Ok(reason) if reason == APP_CLOSED => return,
             Ok(reason) => send(DeviceEvent::Disconnected(reason)),
             Err(e) => send(DeviceEvent::Error(e)),
         }
-        if io.cancelled.load(std::sync::atomic::Ordering::Relaxed) || io.touches.is_closed() {
+        if io.cancelled.load(Ordering::Relaxed) || io.touches.is_closed() {
             return;
         }
         // Drop touches queued while we were down: replaying them later would be wrong.
@@ -276,9 +387,23 @@ pub async fn run(mut io: DeviceIo) {
 
 const APP_CLOSED: &str = "app closed";
 
-async fn session(io: &mut DeviceIo, send: &impl Fn(DeviceEvent)) -> Result<String, String> {
-    send(DeviceEvent::Status("looking for iPhone on USB...".into()));
-    let (udid, provider) = first_usb_provider("mirrovex").await?;
+async fn session(
+    io: &mut DeviceIo,
+    cfg: IphoneConfig,
+    send: &impl Fn(DeviceEvent),
+) -> Result<String, String> {
+    send(DeviceEvent::Status(
+        if cfg.include_wifi {
+            "looking for iPhone (USB / Wi-Fi)..."
+        } else {
+            "looking for iPhone on USB..."
+        }
+        .into(),
+    ));
+    let (udid, is_wifi, provider) = select_iphone_provider("mirrovex", cfg.include_wifi).await?;
+    if !is_wifi && cfg.include_wifi {
+        enable_wifi_connections_best_effort(&*provider).await;
+    }
 
     send(DeviceEvent::Status("opening CoreDevice tunnel...".into()));
     let proxy = CoreDeviceProxy::connect(&*provider)
@@ -382,7 +507,7 @@ async fn session(io: &mut DeviceIo, send: &impl Fn(DeviceEvent)) -> Result<Strin
 
     let video_call = uuid::Uuid::new_v4().to_string().to_uppercase();
     let ssrc = uuid::Uuid::new_v4().as_u128() as u32;
-    let video_offer = build_screen_video_offer(&video_call, &call_info, ssrc)
+    let video_offer = build_screen_video_offer(&video_call, &call_info, ssrc, cfg.max_bitrate)
         .map_err(|e| format!("video offer: {e:?}"))?;
     let video_answer = display
         .start_media_stream(build_start_video_parameters(
@@ -406,14 +531,46 @@ async fn session(io: &mut DeviceIo, send: &impl Fn(DeviceEvent)) -> Result<Strin
     let mut hid = UniversalHidServiceClient::connect_rsd(&mut adapter, &mut handshake)
         .await
         .map_err(|e| format!("no universalhidservice: {e:?}"))?;
-    // Hardware buttons (Home) go through the Indigo HID service; optional.
+    // Hardware buttons (Home, Lock, Volume) and Cmd+V paste go through Indigo HID; optional.
     let mut indigo = match IndigoHidClient::connect_rsd(&mut adapter, &mut handshake).await {
         Ok(c) => Some(c),
         Err(e) => {
-            log::warn!("no hid.indigo service, Home button unavailable: {e:?}");
+            log::warn!("no hid.indigo service, hardware buttons unavailable: {e:?}");
             None
         }
     };
+    let indigo_ready_at = Instant::now() + INDIGO_SETTLE;
+    let has_indigo = indigo.is_some();
+
+    // 2-way iPhone pasteboard over CoreDevice RemoteXPC (separate reader/writer connections).
+    let last_written_clip = Arc::new(Mutex::new(Option::<String>::None));
+    let mut pasteboard_writer = if cfg.enable_clipboard {
+        match PasteboardServiceClient::connect_rsd(&mut adapter, &mut handshake).await {
+            Ok(c) => Some(c),
+            Err(e) => {
+                log::debug!("pasteboardservice writer unavailable: {e:?}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let _pasteboard_poll_task = if cfg.enable_clipboard {
+        match PasteboardServiceClient::connect_rsd(&mut adapter, &mut handshake).await {
+            Ok(reader) => Some(AbortOnDrop(tokio::spawn(poll_pasteboard(
+                reader,
+                io.events.clone(),
+                Arc::clone(&last_written_clip),
+            )))),
+            Err(e) => {
+                log::debug!("pasteboardservice reader unavailable: {e:?}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let has_clipboard = pasteboard_writer.is_some();
 
     // Orientation is optional: without the deviceinfo service the user can still rotate with R.
     let _orientation_task = match DeviceInfoClient::connect_rsd(&mut adapter, &mut handshake).await
@@ -434,9 +591,11 @@ async fn session(io: &mut DeviceIo, send: &impl Fn(DeviceEvent)) -> Result<Strin
             multi_touch: true,
             manual_rotate: true,
             android_nav: false,
+            hardware_buttons: has_indigo,
             audio: false,
             screen_power: false,
-            clipboard: false,
+            clipboard: has_clipboard,
+            wifi: is_wifi,
         },
     });
     log::info!(
@@ -476,22 +635,66 @@ async fn session(io: &mut DeviceIo, send: &impl Fn(DeviceEvent)) -> Result<Strin
         }
         Ok::<(), String>(())
     });
-    let (button_tx, mut button_rx) = mpsc::unbounded_channel::<Button>();
+    enum IndigoAction {
+        Button(Button),
+        SetClipboard { text: String, paste: bool },
+    }
+    let (indigo_tx, mut indigo_rx) = mpsc::unbounded_channel::<IndigoAction>();
+    let clip_guard = Arc::clone(&last_written_clip);
     let button_task = tokio::spawn(async move {
-        while let Some(button) = button_rx.recv().await {
-            let Some((page, usage, hold)) = button.usage() else {
-                continue;
-            };
-            log::info!("button {button:?}");
-            let Some(indigo) = indigo.as_mut() else {
-                log::warn!("button {button:?}: no hid.indigo service on this device");
-                continue;
-            };
-            let pressed = indigo.send_button(page, usage, ButtonState::Down).await;
-            tokio::time::sleep(hold).await;
-            let released = indigo.send_button(page, usage, ButtonState::Up).await;
-            if let Err(e) = pressed.and(released) {
-                log::warn!("button {button:?} failed: {e:?}");
+        let mut settled = false;
+        while let Some(action) = indigo_rx.recv().await {
+            if !settled {
+                let now = Instant::now();
+                if now < indigo_ready_at {
+                    tokio::time::sleep(indigo_ready_at - now).await;
+                }
+                settled = true;
+            }
+            match action {
+                IndigoAction::Button(button) => {
+                    let Some((page, usage, hold)) = button.usage() else {
+                        continue;
+                    };
+                    log::info!("button {button:?}");
+                    let Some(indigo) = indigo.as_mut() else {
+                        log::warn!("button {button:?}: no hid.indigo service on this device");
+                        continue;
+                    };
+                    let pressed = indigo.send_button(page, usage, ButtonState::Down).await;
+                    tokio::time::sleep(hold).await;
+                    let released = indigo.send_button(page, usage, ButtonState::Up).await;
+                    if let Err(e) = pressed.and(released) {
+                        log::warn!("button {button:?} failed: {e:?}");
+                    }
+                }
+                IndigoAction::SetClipboard { text, paste } => {
+                    let Some(writer) = pasteboard_writer.as_mut() else {
+                        continue;
+                    };
+                    if let Ok(mut guard) = clip_guard.lock() {
+                        *guard = Some(text.clone());
+                    }
+                    let items = text_pasteboard_items(&text);
+                    let meta = pasteboard_source_metadata();
+                    if let Err(e) = writer
+                        .set_items(GENERAL_PASTEBOARD, &items, Some(&meta))
+                        .await
+                    {
+                        log::warn!("iPhone pasteboard write failed: {e:?}");
+                        continue;
+                    }
+                    if paste && let Some(indigo) = indigo.as_mut() {
+                        tokio::time::sleep(Duration::from_millis(35)).await;
+                        let _ = indigo.send_keyboard(KEY_LEFT_GUI, ButtonState::Down).await;
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        let _ = indigo.send_keyboard(KEY_V, ButtonState::Down).await;
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                        let _ = indigo.send_keyboard(KEY_V, ButtonState::Up).await;
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        let _ = indigo.send_keyboard(KEY_LEFT_GUI, ButtonState::Up).await;
+                    }
+                }
             }
         }
     });
@@ -502,11 +705,16 @@ async fn session(io: &mut DeviceIo, send: &impl Fn(DeviceEvent)) -> Result<Strin
     let mut saw_key = false;
     let mut params: Vec<u8> = Vec::new();
     let mut fir_seq = 0u8;
-    // RTCP: receiver reports keep the session alive (the device times out after ~20 s without
-    // them); keyframe requests until the first IDR arrives (the device does not repeat it).
+    let mut frames_received = 0u16;
+    let mut video_device_port = video_rtcp.map(|p| p.port).unwrap_or(0);
+    let our_video_ssrc = video_rtcp.map(|p| p.our_ssrc).unwrap_or(ssrc);
+    let session_start = Instant::now();
+    // RTCP: Frame ACK on each completed frame + RCTL every 50 ms prevents reference-frame smearing
+    // during rapid camera motion; receiver reports every 1 s keep the session alive.
+    let mut rctl_tick = tokio::time::interval(RCTL_INTERVAL);
     let mut rtcp_tick = tokio::time::interval(Duration::from_millis(500));
     let mut ticks = 0u32;
-    let mut last_video = std::time::Instant::now();
+    let mut last_video = Instant::now();
     let reason = 'session: loop {
         tokio::select! {
             frame = io.touches.recv() => {
@@ -515,7 +723,13 @@ async fn session(io: &mut DeviceIo, send: &impl Fn(DeviceEvent)) -> Result<Strin
             }
             button = io.buttons.recv() => {
                 let Some(button) = button else { break APP_CLOSED.to_string() };
-                if button_tx.send(button).is_err() { break "button worker stopped".to_string(); }
+                if indigo_tx.send(IndigoAction::Button(button)).is_err() { break "button worker stopped".to_string(); }
+            }
+            ctrl = io.controls.recv() => {
+                let Some(ctrl) = ctrl else { break APP_CLOSED.to_string() };
+                if let DeviceControl::SetClipboard { text, paste } = ctrl {
+                    let _ = indigo_tx.send(IndigoAction::SetClipboard { text, paste });
+                }
             }
             result = &mut hid_task.0 => {
                 break match result {
@@ -530,15 +744,27 @@ async fn session(io: &mut DeviceIo, send: &impl Fn(DeviceEvent)) -> Result<Strin
             dg = video_udp.recv() => {
                 match dg {
                     Ok(dg) => {
-                        last_video = std::time::Instant::now();
+                        last_video = Instant::now();
                         if is_rtcp(&dg.data) {
                             continue;
+                        }
+                        if video_device_port == 0 {
+                            video_device_port = dg.source_port;
                         }
                         if let Some(pkt) = RtpPacket::parse(&dg.data) {
                             video_stats.on_packet(pkt.sequence_number);
                             depack.push(pkt.sequence_number, pkt.timestamp, pkt.payload);
                             let out = depack.take_output();
                             for mut au in au_framer.push(pkt.timestamp, &out, pkt.marker).into_iter().flatten() {
+                                if pkt.marker && video_device_port != 0 {
+                                    frames_received = frames_received.wrapping_add(1);
+                                    let _ = video_udp
+                                        .send_to(
+                                            video_device_port,
+                                            build_frame_ack(our_video_ssrc, pkt.timestamp),
+                                        )
+                                        .await;
+                                }
                                 if has_nal(&au, |t| t == 32) {
                                     params.clear();
                                 }
@@ -597,6 +823,18 @@ async fn session(io: &mut DeviceIo, send: &impl Fn(DeviceEvent)) -> Result<Strin
                     && let Some(pkt) = RtpPacket::parse(&adg.data)
                 {
                     audio_stats.on_packet(pkt.sequence_number);
+                }
+            }
+            _ = rctl_tick.tick() => {
+                if video_device_port != 0 {
+                    let clock = (session_start.elapsed().as_millis() & 0xFFFF) as u16;
+                    let rel_seq = video_stats.relative_seq();
+                    let _ = video_udp
+                        .send_to(
+                            video_device_port,
+                            build_rctl(our_video_ssrc, clock, frames_received, rel_seq),
+                        )
+                        .await;
                 }
             }
             _ = rtcp_tick.tick() => {
@@ -785,6 +1023,10 @@ impl RtpStats {
         }
     }
 
+    fn relative_seq(&self) -> u16 {
+        self.base.map(|b| self.last.wrapping_sub(b)).unwrap_or(0)
+    }
+
     fn block(&self, ssrc: u32) -> ReportBlock {
         let highest = self.cycles | self.last as u32;
         let expected = self
@@ -886,6 +1128,83 @@ fn same_move_topology(a: &[Contact], b: &[Contact]) -> bool {
 
 /// Collapses any back-to-back move-only frames queued in `rx` into `current`.
 /// Returns the frame to send plus an optional state-transition frame to send immediately after.
+const TEXT_UTIS: [&str; 3] = ["public.utf8-plain-text", "public.plain-text", "public.text"];
+
+fn text_pasteboard_items(text: &str) -> Vec<PasteboardWriteItem> {
+    vec![PasteboardWriteItem {
+        types: TEXT_UTIS.iter().map(|t| (*t).to_owned()).collect(),
+        data: TEXT_UTIS
+            .iter()
+            .map(|t| ((*t).to_owned(), text.as_bytes().to_vec()))
+            .collect(),
+    }]
+}
+
+fn pasteboard_source_metadata() -> PasteboardSourceMetadata {
+    static NONCE: OnceLock<String> = OnceLock::new();
+    static WRITES: AtomicI64 = AtomicI64::new(0);
+    let nonce = NONCE.get_or_init(|| format!("mirrovex-{}", uuid::Uuid::new_v4()));
+    PasteboardSourceMetadata {
+        nonce: nonce.clone(),
+        pasteboard_name: "mirrovex".into(),
+        change_count: WRITES.fetch_add(1, Ordering::Relaxed) + 1,
+    }
+}
+
+async fn poll_pasteboard(
+    mut client: PasteboardServiceClient<Box<dyn ReadWrite>>,
+    events: std::sync::mpsc::Sender<DeviceEvent>,
+    last_written: Arc<Mutex<Option<String>>>,
+) {
+    let mut last_change: Option<i64> = None;
+    let mut last_text: Option<String> = None;
+    let mut failures = 0u32;
+    loop {
+        match client
+            .get_with_policy(GENERAL_PASTEBOARD, DataInclusionPolicy::MatchSource)
+            .await
+        {
+            Ok(snap) => {
+                failures = 0;
+                let changed = match (last_change, snap.change_count) {
+                    (None, c) => {
+                        last_change = c;
+                        last_text = snap.text();
+                        false
+                    }
+                    (Some(prev), Some(curr)) if curr != prev => {
+                        last_change = Some(curr);
+                        true
+                    }
+                    _ => false,
+                };
+                if changed
+                    && let Some(text) = snap.text()
+                    && !text.is_empty()
+                {
+                    let is_echo = last_written.lock().ok().and_then(|g| g.clone()).as_deref()
+                        == Some(text.as_str());
+                    if !is_echo && last_text.as_deref() != Some(text.as_str()) {
+                        last_text = Some(text.clone());
+                        if events.send(DeviceEvent::Clipboard(text)).is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                failures += 1;
+                log::debug!("iPhone pasteboard poll failed: {e:?}");
+                if failures >= 5 {
+                    log::warn!("stopping iPhone pasteboard polling: {e:?}");
+                    return;
+                }
+            }
+        }
+        tokio::time::sleep(PASTEBOARD_POLL).await;
+    }
+}
+
 pub fn coalesce_pending_touch(
     mut current: Vec<Contact>,
     rx: &mut mpsc::UnboundedReceiver<Vec<Contact>>,
@@ -898,4 +1217,54 @@ pub fn coalesce_pending_touch(
         }
     }
     (current, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn button_hid_usages_cover_ios_hardware_keys() {
+        assert_eq!(
+            Button::Home.usage().map(|(p, u, _)| (p, u)),
+            Some((0x0C, 0x40))
+        );
+        assert_eq!(
+            Button::Lock.usage().map(|(p, u, _)| (p, u)),
+            Some((0x0C, 0x30))
+        );
+        assert_eq!(
+            Button::VolumeUp.usage().map(|(p, u, _)| (p, u)),
+            Some((0x0C, 0xE9))
+        );
+        assert_eq!(
+            Button::VolumeDown.usage().map(|(p, u, _)| (p, u)),
+            Some((0x0C, 0xEA))
+        );
+        assert_eq!(Button::Back.usage(), None);
+    }
+
+    #[test]
+    fn rtp_stats_relative_seq_handles_wraparound() {
+        let mut stats = RtpStats::default();
+        assert_eq!(stats.relative_seq(), 0);
+        stats.on_packet(65534);
+        stats.on_packet(65535);
+        stats.on_packet(1);
+        assert_eq!(stats.relative_seq(), 3);
+    }
+
+    #[test]
+    fn pasteboard_items_encode_utf8_text_utis() {
+        let items = text_pasteboard_items("Xin chào iPhone");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].types.len(), 3);
+        assert_eq!(
+            items[0].data[0],
+            (
+                "public.utf8-plain-text".to_string(),
+                "Xin chào iPhone".as_bytes().to_vec()
+            )
+        );
+    }
 }

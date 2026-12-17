@@ -1,6 +1,7 @@
 {
   "name": "Call of Duty: Mobile (default HUD)",
   "game": "com.activision.callofduty.shooter",
+  "reference_aspect": 2.17,
   "toggle_key": "Backquote",
   "controls": [
     {"type": "joystick", "up": "W", "left": "A", "down": "S", "right": "D", "center": [0.17, 0.73], "radius": 0.075, "walk_key": "AltLeft"},

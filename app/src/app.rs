@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc as tmpsc;
 
 use crate::{
-    android, audio, continuity, crash, decoder, editor, logbuf,
+    android, audio, continuity, crash, decoder, editor, gamepad, logbuf,
     recorder::{self, Recorder, SharedRecorder},
     renderer,
     update::{self, UpdateState},
@@ -95,7 +95,11 @@ enum StatusSource {
     Starting,
     Looking,
     Device(String),
-    Connected { kind: DeviceKind, udid: String },
+    Connected {
+        kind: DeviceKind,
+        udid: String,
+        wifi: bool,
+    },
     Retrying(String),
 }
 
@@ -105,10 +109,18 @@ impl StatusSource {
             Self::Starting => tr(language, "Starting...", "Đang khởi động...").into(),
             Self::Looking => tr(language, "Looking for phone...", "Đang tìm điện thoại...").into(),
             Self::Device(s) => translate_status(s, language),
-            Self::Connected { kind, udid, .. } => match kind {
-                DeviceKind::Iphone => "iPhone (USB)".into(),
+            Self::Connected {
+                kind, udid, wifi, ..
+            } => match kind {
+                DeviceKind::Iphone => {
+                    if *wifi {
+                        "iPhone (Wi-Fi)".into()
+                    } else {
+                        "iPhone (USB)".into()
+                    }
+                }
                 DeviceKind::Android => {
-                    if android::is_wifi_serial(udid) {
+                    if *wifi || android::is_wifi_serial(udid) {
                         "Android (Wi-Fi)".into()
                     } else {
                         "Android (USB)".into()
@@ -131,6 +143,14 @@ impl Quality {
             Quality::Low => Some(1280),
             Quality::Medium => Some(1920),
             Quality::Native => None,
+        }
+    }
+    fn iphone_max_bitrate(self) -> u32 {
+        match self {
+            Quality::Fast => 3_500_000,
+            Quality::Low => 5_000_000,
+            Quality::Medium => 8_000_000,
+            Quality::Native => mv_device::DEFAULT_SCREEN_VIDEO_BITRATE,
         }
     }
     fn label(self, language: Language) -> &'static str {
@@ -194,7 +214,11 @@ struct Settings {
     pub hw_decode: bool,
     pub device: DeviceKind,
     #[serde(default)]
+    pub iphone_wifi: bool,
+    #[serde(default)]
     pub android_wifi: bool,
+    #[serde(default)]
+    pub android_hevc: bool,
     #[serde(default)]
     pub android_serial: Option<String>,
     #[serde(default = "default_true")]
@@ -247,7 +271,9 @@ impl Default for Settings {
             },
             hw_decode: default_hw_decode(),
             device: DeviceKind::Iphone,
+            iphone_wifi: false,
             android_wifi: false,
+            android_hevc: false,
             android_serial: None,
             android_audio: true,
             clipboard_sync: true,
@@ -288,6 +314,8 @@ impl Settings {
 
 enum BgEvent {
     AndroidDevices(Vec<android::AndroidDevice>),
+    AndroidMdns(Result<Vec<android::MdnsService>, String>),
+    WifiPairResult(bool, String),
     CaptureNotice(bool, String),
     ContinuityProbe(Result<continuity::ContinuityPeer, String>),
     ContinuityResult(bool, String),
@@ -312,8 +340,12 @@ pub struct MirrovexApp {
     quality_running: Quality,
     hw_decode_running: bool,
     device_running: DeviceKind,
+    iphone_wifi_running: bool,
+    iphone_clipboard_running: bool,
     android_wifi_running: bool,
+    android_hevc_running: bool,
     android_serial_running: Option<String>,
+    encode_ms: Option<u16>,
 
     // device state
     ready: bool,
@@ -341,6 +373,9 @@ pub struct MirrovexApp {
     // input
     mouse_down: bool,
     engine: Engine,
+    gamepad: gamepad::GamepadHost,
+    gamepad_name: Option<String>,
+    last_update_at: Instant,
     profile_error: Option<String>,
     active_android_app: Option<String>,
     game_mode: bool,
@@ -357,6 +392,11 @@ pub struct MirrovexApp {
     continuity_clip_input: String,
     saved_profiles: Vec<(String, String)>,
     android_devices: Vec<android::AndroidDevice>,
+    android_mdns: Vec<android::MdnsService>,
+    android_pair_addr: String,
+    android_pair_code: String,
+    android_wifi_busy: bool,
+    android_wifi_status: Option<(bool, String)>,
     diag_copied: bool,
     update_state: UpdateState,
     update_rx: Option<mpsc::Receiver<UpdateState>>,
@@ -474,8 +514,12 @@ impl MirrovexApp {
             quality_running: settings.quality,
             hw_decode_running: settings.hw_decode,
             device_running: settings.device,
+            iphone_wifi_running: settings.iphone_wifi,
+            iphone_clipboard_running: settings.clipboard_sync,
             android_wifi_running: settings.android_wifi,
+            android_hevc_running: settings.android_hevc,
             android_serial_running: settings.android_serial.clone(),
+            encode_ms: None,
             settings,
             fatal: None,
             events: None,
@@ -508,6 +552,9 @@ impl MirrovexApp {
             capture_notice: None,
             mouse_down: false,
             engine: Engine::new(profile),
+            gamepad: gamepad::GamepadHost::new(),
+            gamepad_name: None,
+            last_update_at: Instant::now(),
             profile_error,
             active_android_app: None,
             game_mode: false,
@@ -522,6 +569,11 @@ impl MirrovexApp {
             continuity_clip_input: String::new(),
             saved_profiles,
             android_devices: Vec::new(),
+            android_mdns: Vec::new(),
+            android_pair_addr: String::new(),
+            android_pair_code: String::new(),
+            android_wifi_busy: false,
+            android_wifi_status: None,
             diag_copied: false,
             update_state: UpdateState::Idle,
             update_rx: None,
@@ -573,6 +625,71 @@ impl MirrovexApp {
             });
     }
 
+    fn scan_android_mdns(&mut self, ctx: &egui::Context) {
+        self.android_wifi_busy = true;
+        let tx = self.bg_tx.clone();
+        let repaint = ctx.clone();
+        let _ = thread::Builder::new()
+            .name("adb-mdns".into())
+            .spawn(move || {
+                let res = android::discover_wifi_services();
+                let _ = tx.send(BgEvent::AndroidMdns(res));
+                repaint.request_repaint();
+            });
+    }
+
+    fn pair_android_wifi(&mut self, ctx: &egui::Context, addr: String, code: String) {
+        self.android_wifi_busy = true;
+        self.android_wifi_status = None;
+        let tx = self.bg_tx.clone();
+        let repaint = ctx.clone();
+        let _ = thread::Builder::new()
+            .name("adb-pair".into())
+            .spawn(move || {
+                let ev = match android::pair_wifi(&addr, &code) {
+                    Ok(msg) => BgEvent::WifiPairResult(true, msg),
+                    Err(e) => BgEvent::WifiPairResult(false, e),
+                };
+                let _ = tx.send(ev);
+                repaint.request_repaint();
+            });
+    }
+
+    fn connect_android_wifi(&mut self, ctx: &egui::Context, addr: String) {
+        self.android_wifi_busy = true;
+        self.android_wifi_status = None;
+        let tx = self.bg_tx.clone();
+        let repaint = ctx.clone();
+        let _ = thread::Builder::new()
+            .name("adb-connect".into())
+            .spawn(move || {
+                let ev = match android::connect_wifi(&addr) {
+                    Ok(msg) => BgEvent::WifiPairResult(true, msg),
+                    Err(e) => BgEvent::WifiPairResult(false, e),
+                };
+                let _ = tx.send(ev);
+                repaint.request_repaint();
+            });
+    }
+
+    fn switch_android_usb_to_wifi(&mut self, ctx: &egui::Context) {
+        self.android_wifi_busy = true;
+        self.android_wifi_status = None;
+        let serial = self.settings.android_serial.clone();
+        let tx = self.bg_tx.clone();
+        let repaint = ctx.clone();
+        let _ = thread::Builder::new()
+            .name("adb-tcpip".into())
+            .spawn(move || {
+                let ev = match android::enable_tcpip_over_usb(serial.as_deref()) {
+                    Ok(msg) => BgEvent::WifiPairResult(true, msg),
+                    Err(e) => BgEvent::WifiPairResult(false, e),
+                };
+                let _ = tx.send(ev);
+                repaint.request_repaint();
+            });
+    }
+
     fn start_backend(&mut self, ctx: &egui::Context) {
         if let Err(e) = decoder::check_ffmpeg(self.settings.language) {
             self.fatal = Some(e.to_string());
@@ -585,9 +702,16 @@ impl MirrovexApp {
         let (event_tx, event_rx) = mpsc::channel::<DeviceEvent>();
         let (button_tx, button_rx) = tmpsc::unbounded_channel::<Button>();
         let (control_tx, control_rx) = tmpsc::unbounded_channel::<DeviceControl>();
-        let codec = match self.settings.device {
+        let device_kind = self.settings.device;
+        let codec = match device_kind {
             DeviceKind::Iphone => decoder::Codec::Hevc,
-            DeviceKind::Android => decoder::Codec::H264,
+            DeviceKind::Android => {
+                if self.settings.android_hevc {
+                    decoder::Codec::Hevc
+                } else {
+                    decoder::Codec::H264
+                }
+            }
         };
         let auto_stop_tx = self.bg_tx.clone();
         let auto_stop_lang = self.settings.language;
@@ -645,15 +769,25 @@ impl MirrovexApp {
         self.quality_running = self.settings.quality;
         self.hw_decode_running = self.settings.hw_decode;
         self.device_running = self.settings.device;
+        self.iphone_wifi_running = self.settings.iphone_wifi;
+        self.iphone_clipboard_running = self.settings.clipboard_sync;
         self.android_wifi_running = self.settings.android_wifi;
+        self.android_hevc_running = self.settings.android_hevc;
         self.android_serial_running = self.settings.android_serial.clone();
+        self.encode_ms = None;
+        let iphone_cfg = mv_device::IphoneConfig {
+            include_wifi: self.settings.iphone_wifi,
+            max_bitrate: self.settings.quality.iphone_max_bitrate(),
+            enable_clipboard: self.settings.clipboard_sync,
+        };
         let android_cfg = android::AndroidConfig {
             max_height: self.settings.quality.max_height(),
             include_wifi: self.settings.android_wifi,
             selected_serial: self.settings.android_serial.clone(),
             enable_audio: self.settings.android_audio,
+            prefer_hevc: self.settings.android_hevc,
         };
-        let audio_player = if codec == decoder::Codec::H264 {
+        let audio_player = if device_kind == DeviceKind::Android {
             Some(audio::AudioPlayer::spawn(
                 audio_rx,
                 self.recorder.clone(),
@@ -666,7 +800,7 @@ impl MirrovexApp {
         let cancelled = Arc::new(AtomicBool::new(false));
         let io = DeviceIo {
             video: video_tx,
-            audio: if codec == decoder::Codec::H264 {
+            audio: if device_kind == DeviceKind::Android {
                 Some(audio_tx)
             } else {
                 None
@@ -679,13 +813,13 @@ impl MirrovexApp {
         };
         let repaint = ctx.clone();
         if let Err(e) = thread::Builder::new().name("device".into()).spawn(move || {
-            match codec {
-                decoder::Codec::Hevc => {
+            match device_kind {
+                DeviceKind::Iphone => {
                     match tokio::runtime::Builder::new_multi_thread()
                         .enable_all()
                         .build()
                     {
-                        Ok(rt) => rt.block_on(mv_device::run(io)),
+                        Ok(rt) => rt.block_on(mv_device::run_with_config(io, iphone_cfg)),
                         Err(e) => {
                             let _ = io
                                 .events
@@ -693,7 +827,7 @@ impl MirrovexApp {
                         }
                     }
                 }
-                decoder::Codec::H264 => android::run(io, android_cfg),
+                DeviceKind::Android => android::run(io, android_cfg),
             }
             repaint.request_repaint();
         }) {
@@ -728,6 +862,7 @@ impl MirrovexApp {
         self._decoder = None;
         self.frames = None;
         self.decode_ms = None;
+        self.encode_ms = None;
         self.last_frame = None;
         self.active_android_app = None;
         self.ready = false;
@@ -766,6 +901,7 @@ impl MirrovexApp {
                     self.set_status(StatusSource::Connected {
                         kind: self.device_running,
                         udid,
+                        wifi: capabilities.wifi,
                     });
                 }
                 DeviceEvent::Rotation(deg) => {
@@ -781,8 +917,8 @@ impl MirrovexApp {
                             true,
                             tr(
                                 self.settings.language,
-                                "Synced clipboard from Android",
-                                "Đã đồng bộ clipboard từ Android",
+                                "Synced clipboard from phone",
+                                "Đã đồng bộ clipboard từ điện thoại",
                             )
                             .into(),
                             Instant::now(),
@@ -814,10 +950,15 @@ impl MirrovexApp {
                     }
                     continue;
                 }
+                DeviceEvent::EncodeLatencyMs(ms) => {
+                    self.encode_ms = Some(ms);
+                    continue;
+                }
                 DeviceEvent::Error(e) | DeviceEvent::Disconnected(e) => {
                     self.stop_recording(None);
                     self.engine.release_all(&mut self.touches);
                     self.ready = false;
+                    self.encode_ms = None;
                     self.capabilities = DeviceCapabilities::default();
                     self.screen_off = false;
                     self.touches = TouchState::new();
@@ -932,7 +1073,13 @@ impl MirrovexApp {
         let lang = self.settings.language;
         let codec = match self.device_running {
             DeviceKind::Iphone => decoder::Codec::Hevc,
-            DeviceKind::Android => decoder::Codec::H264,
+            DeviceKind::Android => {
+                if self.android_hevc_running {
+                    decoder::Codec::Hevc
+                } else {
+                    decoder::Codec::H264
+                }
+            }
         };
         let path =
             recorder::default_capture_dir().join(recorder::capture_filename("Mirrovex", "mp4"));
@@ -1382,6 +1529,29 @@ impl MirrovexApp {
                 {
                     self.send_button(Button::Home);
                 }
+                if self.capabilities.hardware_buttons {
+                    if ui
+                        .add_enabled(self.ready, egui::Button::new(tr(lang, "Lock", "Khoá")))
+                        .on_hover_text(tr(lang, "Lock / Power button", "Nút Khoá / Nguồn"))
+                        .clicked()
+                    {
+                        self.send_button(Button::Lock);
+                    }
+                    if ui
+                        .add_enabled(self.ready, egui::Button::new("Vol+"))
+                        .on_hover_text(tr(lang, "Volume Up", "Tăng âm lượng"))
+                        .clicked()
+                    {
+                        self.send_button(Button::VolumeUp);
+                    }
+                    if ui
+                        .add_enabled(self.ready, egui::Button::new("Vol-"))
+                        .on_hover_text(tr(lang, "Volume Down", "Giảm âm lượng"))
+                        .clicked()
+                    {
+                        self.send_button(Button::VolumeDown);
+                    }
+                }
                 if self.capabilities.android_nav {
                     if ui
                         .add_enabled(self.ready, egui::Button::new(tr(lang, "Back", "Quay lại")))
@@ -1606,6 +1776,33 @@ impl MirrovexApp {
                 if self.settings.device == DeviceKind::Android && prev_device != DeviceKind::Android {
                     self.refresh_android_devices(ctx);
                 }
+                if self.settings.device == DeviceKind::Iphone {
+                    ui.checkbox(
+                        &mut self.settings.iphone_wifi,
+                        tr(
+                            lang,
+                            "Allow iPhone over Wi-Fi (plug USB once to enable)",
+                            "Cho phép iPhone qua Wi-Fi (cắm USB 1 lần để bật)",
+                        ),
+                    );
+                    ui.checkbox(
+                        &mut self.settings.clipboard_sync,
+                        tr(
+                            lang,
+                            "Sync clipboard (iPhone <-> PC)",
+                            "Đồng bộ clipboard (iPhone <-> PC)",
+                        ),
+                    );
+                    ui.label(
+                        RichText::new(tr(
+                            lang,
+                            "iOS 27+ Engine 3.1: 60 fps HEVC with RTCP Frame ACK/RCTL anti-smearing, Wi-Fi, 2-way clipboard, and 5-finger HID.",
+                            "iOS 27+ Engine 3.1: HEVC 60 fps có RTCP Frame ACK/RCTL chống vỡ hình, Wi-Fi, clipboard 2 chiều và HID 5 ngón.",
+                        ))
+                        .small()
+                        .weak(),
+                    );
+                }
                 if self.settings.device == DeviceKind::Android {
                     let wifi_before = self.settings.android_wifi;
                     ui.checkbox(
@@ -1614,7 +1811,129 @@ impl MirrovexApp {
                     );
                     if self.settings.android_wifi != wifi_before {
                         self.refresh_android_devices(ctx);
+                        if self.settings.android_wifi {
+                            self.scan_android_mdns(ctx);
+                        }
                     }
+                    if self.settings.android_wifi {
+                        ui.indent("android_wifi_pair", |ui| {
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.android_pair_addr)
+                                        .hint_text("IP:Port")
+                                        .desired_width(135.0),
+                                );
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.android_pair_code)
+                                        .hint_text("Code")
+                                        .desired_width(60.0),
+                                );
+                                if ui
+                                    .add_enabled(
+                                        !self.android_wifi_busy,
+                                        egui::Button::new(tr(lang, "Pair", "Ghép")).small(),
+                                    )
+                                    .clicked()
+                                {
+                                    let addr = self.android_pair_addr.clone();
+                                    let code = self.android_pair_code.clone();
+                                    self.pair_android_wifi(ctx, addr, code);
+                                }
+                                if ui
+                                    .add_enabled(
+                                        !self.android_wifi_busy,
+                                        egui::Button::new(tr(lang, "Connect", "Nối")).small(),
+                                    )
+                                    .clicked()
+                                {
+                                    let addr = self.android_pair_addr.clone();
+                                    self.connect_android_wifi(ctx, addr);
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add_enabled(
+                                        !self.android_wifi_busy,
+                                        egui::Button::new(tr(lang, "Scan LAN", "Quét LAN")).small(),
+                                    )
+                                    .clicked()
+                                {
+                                    self.scan_android_mdns(ctx);
+                                }
+                                if ui
+                                    .add_enabled(
+                                        !self.android_wifi_busy,
+                                        egui::Button::new(tr(
+                                            lang,
+                                            "USB -> Wi-Fi (5555)",
+                                            "USB -> Wi-Fi (5555)",
+                                        ))
+                                        .small(),
+                                    )
+                                    .on_hover_text(tr(
+                                        lang,
+                                        "Enable ADB TCP/IP 5555 on the plugged USB Android and connect over Wi-Fi",
+                                        "Bật ADB TCP/IP 5555 trên máy Android đang cắm USB và tự nối qua Wi-Fi",
+                                    ))
+                                    .clicked()
+                                {
+                                    self.switch_android_usb_to_wifi(ctx);
+                                }
+                            });
+                            let mut click_connect: Option<String> = None;
+                            let mut click_fill: Option<String> = None;
+                            for svc in &self.android_mdns {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} ({})",
+                                            svc.address,
+                                            if svc.is_pairing() { "pair" } else { "connect" }
+                                        ))
+                                        .monospace()
+                                        .small(),
+                                    );
+                                    if svc.is_pairing() {
+                                        if ui
+                                            .small_button(tr(lang, "Use", "Chọn"))
+                                            .clicked()
+                                        {
+                                            click_fill = Some(svc.address.clone());
+                                        }
+                                    } else if ui
+                                        .add_enabled(
+                                            !self.android_wifi_busy,
+                                            egui::Button::new(tr(lang, "Connect", "Nối")).small(),
+                                        )
+                                        .clicked()
+                                    {
+                                        click_connect = Some(svc.address.clone());
+                                    }
+                                });
+                            }
+                            if let Some(addr) = click_fill {
+                                self.android_pair_addr = addr;
+                            }
+                            if let Some(addr) = click_connect {
+                                self.connect_android_wifi(ctx, addr);
+                            }
+                            if let Some((ok, msg)) = &self.android_wifi_status {
+                                ui.label(
+                                    RichText::new(msg)
+                                        .small()
+                                        .color(if *ok { crate::GOOD } else { crate::BAD }),
+                                );
+                            }
+                        });
+                    }
+                    ui.checkbox(
+                        &mut self.settings.android_hevc,
+                        tr(
+                            lang,
+                            "Use H.265 (HEVC) video codec (lower Wi-Fi bitrate)",
+                            "Dùng codec video H.265 (HEVC - nhẹ mạng Wi-Fi hơn)",
+                        ),
+                    );
                     let mut audio_on = self.settings.android_audio;
                     if ui
                         .checkbox(
@@ -1687,18 +2006,32 @@ impl MirrovexApp {
                     ui.label(
                         RichText::new(tr(
                             lang,
-                            "Engine 3.0 streams 60 fps H.264 with GPU YUV420p shader, USB audio, and 5-finger multi-touch.",
-                            "Engine 3.0 truyền H.264 60 fps với shader GPU YUV420p, âm thanh USB và đa điểm 5 ngón.",
+                            "Engine 3.1 streams 60 fps H.264/H.265 with GPU YUV420p shader, USB audio, Wireless Debugging, and 5-finger multi-touch.",
+                            "Engine 3.1 truyền H.264/H.265 60 fps với shader GPU YUV420p, âm thanh USB, Wireless Debugging và đa điểm 5 ngón.",
                         ))
                         .small()
                         .weak(),
                     );
                 }
                 if self.settings.device != self.device_running
+                    || self.settings.iphone_wifi != self.iphone_wifi_running
+                    || (self.settings.device == DeviceKind::Iphone
+                        && self.settings.clipboard_sync != self.iphone_clipboard_running)
                     || self.settings.android_wifi != self.android_wifi_running
+                    || self.settings.android_hevc != self.android_hevc_running
                     || self.settings.android_serial != self.android_serial_running
                 {
                     self.restart_backend(ctx);
+                }
+                if let Some(pad) = &self.gamepad_name {
+                    ui.label(
+                        RichText::new(format!(
+                            "{}: {pad}",
+                            tr(lang, "Gamepad connected", "Tay cầm đã kết nối")
+                        ))
+                        .small()
+                        .color(crate::GOOD),
+                    );
                 }
                 ui.add_space(8.0);
                 ui.heading(tr(lang, "Key profile", "Profile phím"));
@@ -2499,14 +2832,28 @@ impl MirrovexApp {
                 );
 
                 if self.settings.show_hud && self.editor.is_none() {
-                    let ms = self
+                    let dec_ms = self
                         .decode_ms
                         .as_ref()
                         .map(|a| a.load(Ordering::Relaxed))
                         .unwrap_or(0);
-                    let mut parts = vec!["Engine 3.0 YUV".to_string(), format!("{} fps", self.fps)];
-                    if ms > 0 {
-                        parts.push(format!("{ms} ms"));
+                    let codec_tag = match self.device_running {
+                        DeviceKind::Iphone => "HEVC",
+                        DeviceKind::Android if self.android_hevc_running => "HEVC",
+                        DeviceKind::Android => "H.264",
+                    };
+                    let mut parts = vec![
+                        format!("Engine 3.1 {codec_tag}"),
+                        format!("{} fps", self.fps),
+                    ];
+                    if let Some(enc) = self.encode_ms {
+                        parts.push(format!("enc {enc} ms"));
+                    }
+                    if dec_ms > 0 {
+                        parts.push(format!("dec {dec_ms} ms"));
+                    }
+                    if self.gamepad_name.is_some() {
+                        parts.push("Pad".into());
                     }
                     if self.capabilities.audio && self.settings.android_audio {
                         parts.push("Audio".into());
@@ -2613,60 +2960,62 @@ impl MirrovexApp {
     }
 
     fn handle_android_drop_and_paste(&mut self, ctx: &egui::Context) {
-        if self.device_running != DeviceKind::Android {
-            return;
-        }
         let lang = self.settings.language;
         let serial = self
             .android_serial_running
             .clone()
             .or_else(|| self.settings.android_serial.clone());
 
-        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
-        for item in dropped {
-            let Some(path) = item.path else {
-                continue;
-            };
-            let name = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("file")
-                .to_owned();
-            let action = android::classify_dropped_path(&path);
-            let pending_msg = match action {
-                android::DroppedAction::ApkInstall => {
-                    format!("{} {name}...", tr(lang, "Installing", "Đang cài"))
-                }
-                android::DroppedAction::FilePush => {
-                    format!("{} {name}...", tr(lang, "Pushing", "Đang gửi"))
-                }
-            };
-            self.capture_notice = Some((true, pending_msg, Instant::now()));
+        if self.device_running == DeviceKind::Android {
+            let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+            for item in dropped {
+                let Some(path) = item.path else {
+                    continue;
+                };
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("file")
+                    .to_owned();
+                let action = android::classify_dropped_path(&path);
+                let pending_msg = match action {
+                    android::DroppedAction::ApkInstall => {
+                        format!("{} {name}...", tr(lang, "Installing", "Đang cài"))
+                    }
+                    android::DroppedAction::FilePush => {
+                        format!("{} {name}...", tr(lang, "Pushing", "Đang gửi"))
+                    }
+                };
+                self.capture_notice = Some((true, pending_msg, Instant::now()));
 
-            let tx = self.bg_tx.clone();
-            let repaint = ctx.clone();
-            let serial_arg = serial.clone();
-            let _ = thread::Builder::new()
-                .name("adb-drop".into())
-                .spawn(move || {
-                    let notice = match android::transfer_dropped_file(serial_arg.as_deref(), &path)
-                    {
-                        Ok((android::DroppedAction::ApkInstall, file_name)) => (
-                            true,
-                            format!("{}: {file_name}", tr(lang, "Installed APK", "Đã cài APK")),
-                        ),
-                        Ok((android::DroppedAction::FilePush, file_name)) => (
-                            true,
-                            format!(
-                                "{}: /sdcard/Download/{file_name}",
-                                tr(lang, "Pushed file", "Đã chép tệp")
-                            ),
-                        ),
-                        Err(e) => (false, e),
-                    };
-                    let _ = tx.send(BgEvent::CaptureNotice(notice.0, notice.1));
-                    repaint.request_repaint();
-                });
+                let tx = self.bg_tx.clone();
+                let repaint = ctx.clone();
+                let serial_arg = serial.clone();
+                let _ = thread::Builder::new()
+                    .name("adb-drop".into())
+                    .spawn(move || {
+                        let notice =
+                            match android::transfer_dropped_file(serial_arg.as_deref(), &path) {
+                                Ok((android::DroppedAction::ApkInstall, file_name)) => (
+                                    true,
+                                    format!(
+                                        "{}: {file_name}",
+                                        tr(lang, "Installed APK", "Đã cài APK")
+                                    ),
+                                ),
+                                Ok((android::DroppedAction::FilePush, file_name)) => (
+                                    true,
+                                    format!(
+                                        "{}: /sdcard/Download/{file_name}",
+                                        tr(lang, "Pushed file", "Đã chép tệp")
+                                    ),
+                                ),
+                                Err(e) => (false, e),
+                            };
+                        let _ = tx.send(BgEvent::CaptureNotice(notice.0, notice.1));
+                        repaint.request_repaint();
+                    });
+            }
         }
 
         if self.ready && !self.game_mode && self.editor.is_none() && !ctx.wants_keyboard_input() {
@@ -2684,11 +3033,11 @@ impl MirrovexApp {
                         true,
                         format!(
                             "{} ({chars})",
-                            tr(lang, "Pasted text to Android", "Đã dán chữ sang Android")
+                            tr(lang, "Pasted text to phone", "Đã dán chữ sang điện thoại")
                         ),
                         Instant::now(),
                     ));
-                } else {
+                } else if self.device_running == DeviceKind::Android {
                     let tx = self.bg_tx.clone();
                     let repaint = ctx.clone();
                     let serial_arg = serial;
@@ -2922,6 +3271,13 @@ fn translate_status(s: &str, language: Language) -> String {
             )
             .into()
         }
+    } else if l.contains("no iphone on usb or wi-fi") {
+        tr(
+            language,
+            "Connect USB (or same Wi-Fi), unlock iPhone and tap Trust",
+            "Cắm cáp USB (hoặc cùng mạng Wi-Fi), mở khoá iPhone và bấm Tin cậy",
+        )
+        .into()
     } else if l.contains("no iphone on usb") {
         tr(
             language,
@@ -3096,6 +3452,40 @@ impl eframe::App for MirrovexApp {
         while let Ok(ev) = self.bg_rx.try_recv() {
             match ev {
                 BgEvent::AndroidDevices(list) => self.android_devices = list,
+                BgEvent::AndroidMdns(res) => {
+                    self.android_wifi_busy = false;
+                    match res {
+                        Ok(list) => {
+                            if list.is_empty() {
+                                self.android_wifi_status = Some((
+                                    false,
+                                    tr(
+                                        self.settings.language,
+                                        "No Wireless Debugging devices found on LAN",
+                                        "Không thấy máy Android bật Wireless Debugging trong LAN",
+                                    )
+                                    .into(),
+                                ));
+                            } else {
+                                self.android_wifi_status = None;
+                            }
+                            self.android_mdns = list;
+                        }
+                        Err(e) => {
+                            self.android_wifi_status = Some((false, e));
+                        }
+                    }
+                }
+                BgEvent::WifiPairResult(ok, msg) => {
+                    self.android_wifi_busy = false;
+                    self.android_wifi_status = Some((ok, msg.clone()));
+                    if ok {
+                        self.android_pair_code.clear();
+                        self.capture_notice = Some((true, msg, Instant::now()));
+                        self.refresh_android_devices(ctx);
+                        self.scan_android_mdns(ctx);
+                    }
+                }
                 BgEvent::CaptureNotice(ok, msg) => {
                     self.capture_notice = Some((ok, msg, Instant::now()));
                 }
@@ -3169,8 +3559,49 @@ impl eframe::App for MirrovexApp {
         self.mouse_touch(ctx);
         self.handle_android_drop_and_paste(ctx);
         self.shortcuts(ctx);
+
+        let now = Instant::now();
+        let dt_secs = now
+            .saturating_duration_since(self.last_update_at)
+            .as_secs_f32();
+        self.last_update_at = now;
+        let gp = self.gamepad.poll(dt_secs);
+        self.gamepad_name = gp.active_name;
+        if let Some(ed) = self.editor.as_mut() {
+            if ed.capturing() {
+                for &(name, pressed) in &gp.buttons {
+                    if pressed && ed.feed_captured_key(name) {
+                        break;
+                    }
+                }
+            }
+        } else {
+            if gp.toggle_game_mode && self.ready {
+                self.set_game_mode(ctx, !self.game_mode);
+            }
+            if self.game_mode && self.ready {
+                for &(name, pressed) in &gp.buttons {
+                    self.engine.key(name, pressed, now, &mut self.touches);
+                }
+                self.engine.set_analog_joystick(
+                    gp.left_stick[0],
+                    gp.left_stick[1],
+                    now,
+                    &mut self.touches,
+                );
+                if gp.right_stick_delta[0] != 0.0 || gp.right_stick_delta[1] != 0.0 {
+                    self.engine.mouse_delta(
+                        gp.right_stick_delta[0],
+                        gp.right_stick_delta[1],
+                        now,
+                        &mut self.touches,
+                    );
+                }
+            }
+        }
+
         if self.game_mode {
-            self.engine.tick(Instant::now(), &mut self.touches);
+            self.engine.tick(now, &mut self.touches);
         }
         self.flush_touches();
 
@@ -3183,9 +3614,12 @@ impl eframe::App for MirrovexApp {
         self.editor_panel(ctx);
         self.crash_dialog(ctx);
         self.picture(ctx);
-        let tick_ms = if self.game_mode && self.engine.needs_fast_tick() {
+        let tick_ms = if self.game_mode && (self.engine.needs_fast_tick() || gp.has_active_input) {
             4
-        } else if self.touches.active_count() > 0 || self.recording_started.is_some() {
+        } else if self.touches.active_count() > 0
+            || self.recording_started.is_some()
+            || self.gamepad_name.is_some()
+        {
             16
         } else {
             250

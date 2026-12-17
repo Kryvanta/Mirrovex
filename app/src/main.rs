@@ -14,6 +14,7 @@ mod continuity;
 mod crash;
 mod decoder;
 mod editor;
+mod gamepad;
 mod logbuf;
 mod recorder;
 mod renderer;

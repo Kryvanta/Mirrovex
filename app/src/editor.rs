@@ -217,6 +217,9 @@ fn serde_json_pretty(p: &Profile) -> Result<String, String> {
     if let Some(g) = &p.game {
         out += &field("game", js(g)?);
     }
+    if let Some(ra) = p.reference_aspect {
+        out += &field("reference_aspect", js(&ra)?);
+    }
     out += &field("toggle_key", js(&p.toggle_key)?);
     out += "  \"controls\": [\n";
     let mut lines = Vec::with_capacity(p.controls.len());
@@ -253,6 +256,16 @@ impl Editor {
 
     pub fn capturing(&self) -> bool {
         self.capture.is_some()
+    }
+
+    /// Assigns an externally captured key (such as a physical gamepad button) to the active
+    /// capture slot, if any.
+    pub fn feed_captured_key(&mut self, name: &str) -> bool {
+        let Some(slot) = self.capture.take() else {
+            return false;
+        };
+        self.selected = self.assign(slot, name);
+        true
     }
 
     fn slots(&self) -> Vec<Slot> {
